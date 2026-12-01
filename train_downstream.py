@@ -1,7 +1,9 @@
 import os
 import glob
 import json
+import math
 import random
+import hashlib
 import datetime
 import cv2
 import optuna
@@ -21,6 +23,7 @@ from config_utils import parse_with_config
 
 PHASE_SEQUENCE = ("baseline", "hpo", "hero", "microtune", "export")
 
+
 def enforce_reproducibility(seed: int = 42) -> None:
     os.environ['PYTHONHASHSEED'] = str(seed)
     random.seed(seed)
@@ -37,6 +40,23 @@ def atomic_torch_save(obj, path: str) -> None:
     tmp_path = f"{path}.tmp"
     torch.save(obj, tmp_path)
     os.replace(tmp_path, path)
+
+
+def atomic_json_save(obj, path: str) -> None:
+    """Prevents truncated JSON metadata or caches if the process is terminated mid-write."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(obj, f, indent=4)
+    os.replace(tmp_path, path)
+
+
+def compute_file_sha256(path: str, prefix_len: int = 12) -> str:
+    """Computes a deterministic SHA-256 hex prefix for manifest cache keying."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()[:prefix_len]
 
 
 def load_phase1_encoder_weights(context_encoder: nn.Module, pt_weights_path: str, device: torch.device) -> None:
@@ -74,8 +94,8 @@ def load_phase1_encoder_weights(context_encoder: nn.Module, pt_weights_path: str
             f"[-] CRITICAL: Phase 1 -> Phase 2 encoder key mismatch! "
             f"Missing non-LoRA: {non_lora_missing[:5]} | Unexpected: {incompatible.unexpected_keys[:5]}"
         )
-        
-        
+
+
 def build_model_kwargs(ModelClass, num_classes: int, backbone_name: str, isolated_stem: bool,
                        enable_dirac: bool, enable_scse: bool,
                        use_lora: bool, lora_r: int, lora_alpha: int) -> dict:
@@ -234,9 +254,13 @@ class AlphaBalancedFocalGDLLoss(nn.Module):
 
 def feature_distillation_loss(student_features, teacher_features):
     """
-    Computes L2-normalized multi-stage feature MSE loss.
-    Returns (loss_tensor, valid_stages) so callers never halve task loss on mismatched architectures.
+    Computes scale-invariant channel-summed cosine MSE (2 - 2*cos_sim in [0, 4])
+    so every hierarchical MiT stage (C=64..512) contributes equally regardless of width.
+    Returns (loss_tensor, valid_stages) so callers skip KD cleanly on mismatched architectures.
     """
+    if not student_features or not teacher_features:
+        return torch.tensor(0.0, dtype=torch.float32), 0
+
     device = student_features[0].device
     loss = torch.tensor(0.0, device=device, dtype=torch.float32)
     valid_stages = 0
@@ -244,7 +268,7 @@ def feature_distillation_loss(student_features, teacher_features):
         if s_feat.shape == t_feat.shape:
             s_norm = F.normalize(s_feat.float(), dim=1, eps=1e-8)
             t_norm = F.normalize(t_feat.float(), dim=1, eps=1e-8)
-            loss = loss + F.mse_loss(s_norm, t_norm)
+            loss = loss + ((s_norm - t_norm) ** 2).sum(dim=1).mean()
             valid_stages += 1
     if valid_stages == 0:
         return loss, 0
@@ -334,7 +358,7 @@ def export_to_onnx(model, weights_path: str, run_dir: str, device: torch.device,
 
 
 # ====================================================================================
-# --- PIPELINE MANAGEMENT, OPTIMIZER & GRAD-CAM ---
+# --- PIPELINE MANAGEMENT, OPTIMIZER, SCHEDULER & GRAD-CAM ---
 # ====================================================================================
 
 def build_llrd_optimizer(model, base_lr: float, weight_decay: float, decay_rate: float, phase: str):
@@ -363,6 +387,22 @@ def build_llrd_optimizer(model, base_lr: float, weight_decay: float, decay_rate:
         param_groups.append({'params': [param], 'lr': lr, 'weight_decay': weight_decay})
 
     return optim.AdamW(param_groups)
+
+
+def build_cosine_scheduler(optimizer, max_epochs: int, min_lr_ratio: float = 0.01):
+    """
+    Multiplicative cosine annealing scheduler that preserves exact inter-layer LLRD
+    learning-rate ratios across all epochs (unlike a flat absolute eta_min floor).
+    Reference: Loshchilov & Hutter, ICLR 2017; Clark et al., ICLR 2020.
+    """
+    total_epochs = max(1, int(max_epochs))
+
+    def lr_lambda(epoch: int) -> float:
+        progress = min(max(float(epoch) / float(total_epochs), 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
 
 def resolve_teacher_checkpoint(args, cfg, model_name: str, dataset_name: str, active_seed: int):
@@ -434,8 +474,7 @@ class ExperimentManager:
             "best_val_loss": None,
             "patience_counter": 0
         }
-        with open(os.path.join(run_dir, "state.json"), 'w') as f:
-            json.dump(state, f, indent=4)
+        atomic_json_save(state, os.path.join(run_dir, "state.json"))
         return state
 
     def _resume_run(self, run_dir: str):
@@ -507,16 +546,21 @@ def compute_dataset_statistics(dataset_name: str, splits_root: str, img_size, nu
     """
     Computes exact Median Frequency Balancing alpha and full-precision Global Volume Anchored
     GDL weights over the full deterministic (unaugmented, unshuffled) training split.
-    Caches weights per dataset + resolution to avoid repeated full-split scans.
+    Caches weights atomically keyed by resolution, class count, and train.csv SHA-256 hash.
     """
-    cache_path = os.path.join(splits_root, dataset_name, f"class_loss_weights_{img_size[0]}x{img_size[1]}.json")
+    train_csv_path = os.path.join(splits_root, dataset_name, "train.csv")
+    manifest_hash = compute_file_sha256(train_csv_path) if os.path.exists(train_csv_path) else "nohash"
+    cache_path = os.path.join(
+        splits_root, dataset_name,
+        f"class_loss_weights_{img_size[0]}x{img_size[1]}_c{num_classes}_{manifest_hash}.json"
+    )
     if os.path.exists(cache_path):
         with open(cache_path, "r") as f:
             cached = json.load(f)
         if len(cached.get("alpha", [])) == num_classes and len(cached.get("gdl", [])) == num_classes:
             return cached["alpha"], cached["gdl"]
 
-    print(f"[*] Computing full-split deterministic class statistics for {dataset_name} ({img_size})...")
+    print(f"[*] Computing full-split deterministic class statistics for {dataset_name} ({img_size}, hash={manifest_hash})...")
     stats_dataset = DownstreamSegmentationDataset(
         dataset_name=dataset_name,
         split="train",
@@ -556,8 +600,14 @@ def compute_dataset_statistics(dataset_name: str, splits_root: str, img_size, nu
     alpha_list = alpha.tolist()
     gdl_list = gdl.tolist()
 
-    with open(cache_path, "w") as f:
-        json.dump({"alpha": alpha_list, "gdl": gdl_list, "pixel_counts": pixel_counts.tolist()}, f, indent=4)
+    atomic_json_save({
+        "manifest_hash": manifest_hash,
+        "image_size": [int(img_size[0]), int(img_size[1])],
+        "num_classes": int(num_classes),
+        "alpha": alpha_list,
+        "gdl": gdl_list,
+        "pixel_counts": pixel_counts.tolist()
+    }, cache_path)
 
     return alpha_list, gdl_list
 
@@ -566,7 +616,7 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
                   train_loader, val_loader, num_classes: int, empirical_alpha, global_gdl,
                   device: torch.device, cfg_hpo: dict, accum_steps: int = 4, active_seed: int = 42,
                   enable_boundary_loss: bool = True, gdl_type: str = 'global_anchored',
-                  teacher_model=None, enable_kd: bool = False):
+                  teacher_model=None, enable_kd: bool = False, kd_weight: float = 0.25):
     db_path = os.path.join(run_dir, "hpo_sweep.db")
     sampler = optuna.samplers.TPESampler(seed=active_seed)
     study = optuna.create_study(
@@ -627,7 +677,7 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
                             _, t_feats = teacher_model(x_full, return_features=True)
                         loss_kd, valid_stages = feature_distillation_loss(s_feats, t_feats)
                         if valid_stages > 0:
-                            loss = (0.5 * loss) + (0.5 * loss_kd)
+                            loss = loss + (kd_weight * loss_kd)
 
                     loss = loss / accum_steps
 
@@ -672,10 +722,25 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
     print(f"    optuna-dashboard sqlite:///{db_path}")
     print("=" * 80 + "\n")
 
-    study.optimize(objective, n_trials=cfg_hpo['n_trials'])
-    with open(os.path.join(run_dir, "best_params.json"), "w") as f:
-        json.dump(study.best_params, f, indent=4)
-    return study.best_value
+    # Enforce exact trial budget across crash-resume cycles
+    finished = [
+        t for t in study.trials
+        if t.state in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
+    ]
+    remaining_trials = max(0, int(cfg_hpo['n_trials']) - len(finished))
+    if remaining_trials > 0:
+        print(f"[*] Executing {remaining_trials}/{cfg_hpo['n_trials']} remaining HPO trials...")
+        study.optimize(objective, n_trials=remaining_trials)
+    else:
+        print(f"[>>] All {cfg_hpo['n_trials']} HPO trials already completed in study DB.")
+
+    final_completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None]
+    if final_completed:
+        atomic_json_save(study.best_params, os.path.join(run_dir, "best_params.json"))
+        return study.best_value
+
+    atomic_json_save({}, os.path.join(run_dir, "best_params.json"))
+    return max(0.0, best_study_miou[0])
 
 
 # ====================================================================================
@@ -708,11 +773,13 @@ def main():
 
     gdl_type = ablation_cfg.get('gdl_type', 'global_anchored')
     enable_kd = ablation_cfg.get('enable_kd', True)
+    kd_weight = float(cfg.get('kd_weight', 0.25))
+    min_lr_ratio = float(cfg.get('min_lr_ratio', 0.01))
     use_lora = ablation_cfg.get('use_lora', cfg.get('use_lora', False))
     accum_steps = cfg.get('gradient_accumulation_steps', 4)
     lora_r = cfg.get('lora', {}).get('r', 8)
     lora_alpha = cfg.get('lora', {}).get('alpha', 16)
-    llrd_decay = ablation_cfg.get('llrd_decay', cfg.get('llrd_decay', 0.85))
+    llrd_decay = float(ablation_cfg.get('llrd_decay', cfg.get('llrd_decay', 0.85)))
 
     high_capacity_backbones = {'mit_b3', 'mit_b4', 'mit_b5'}
     if use_lora and ablation_cfg.get('dynamic_lora_rank', False) and cfg['backbone'] in high_capacity_backbones:
@@ -720,8 +787,9 @@ def main():
         lora_r = max(4, lora_r // 2)
         lora_alpha = max(8, lora_alpha // 2)
 
-    if ablation_cfg.get('adaptive_llrd_decay', False) and cfg['backbone'] in high_capacity_backbones:
-        print(f"[*] Adaptive LLRD Active: Enforcing steeper gradient decay for {cfg['backbone']}")
+    # Gate adaptive_llrd_decay on llrd_decay < 1.0 so flat-LR ablations (NoLLRD/Vanilla_V1) are preserved
+    if llrd_decay < 1.0 and ablation_cfg.get('adaptive_llrd_decay', False) and cfg['backbone'] in high_capacity_backbones:
+        print(f"[*] Adaptive LLRD Active: Enforcing steeper gradient decay for {cfg['backbone']} (0.75)")
         llrd_decay = 0.75
 
     model_kwargs = build_model_kwargs(
@@ -749,8 +817,7 @@ def main():
     if phase == "export":
         onnx_opset = int(cfg.get('onnx_opset', 16))
         export_to_onnx(model, state["inherit_weights"], run_dir, DEVICE, img_size=img_size, opset_version=onnx_opset)
-        with open(os.path.join(run_dir, "results.json"), 'w') as f:
-            json.dump({"phase": phase, "onnx_opset": onnx_opset}, f, indent=4)
+        atomic_json_save({"phase": phase, "onnx_opset": onnx_opset}, os.path.join(run_dir, "results.json"))
         return
 
     # Deterministic full-split class statistics (never perturbs train_loader RNG)
@@ -796,7 +863,7 @@ def main():
     teacher_ckpt_path = resolve_teacher_checkpoint(args, cfg, model_name, dataset_name, active_seed) if enable_kd else None
     if enable_kd and teacher_ckpt_path and os.path.exists(teacher_ckpt_path):
         teacher_bb = cfg.get('teacher_backbone', 'mit_b4')
-        print(f"[*] Initializing Feature-Level KD Teacher ({teacher_bb}) from: {teacher_ckpt_path}")
+        print(f"[*] Initializing Feature-Level KD Teacher ({teacher_bb}, w={kd_weight}) from: {teacher_ckpt_path}")
         t_state_dict = torch.load(teacher_ckpt_path, map_location=DEVICE, weights_only=True)
         teacher_model = models.instantiate_model_from_checkpoint(
             ModelClass=ModelClass,
@@ -816,7 +883,9 @@ def main():
     else:
         early_stop_patience = int(patience_cfg)
 
-    if phase == "baseline" and not state["is_resume"]:
+    # Gate Phase 1 encoder loading on checkpoint.pt absence so Epoch-1 crashes still inherit JEPA weights
+    checkpoint_path = os.path.join(run_dir, "checkpoint.pt")
+    if phase == "baseline" and not os.path.exists(checkpoint_path):
         pt_weights = os.path.join("weights", model.__class__.__name__, dataset_name, trial_name, f"jepa_context_encoder_{cfg['backbone']}.pt")
         if not os.path.exists(pt_weights):
             fallback_pt = os.path.join("weights", model.__class__.__name__, dataset_name, f"baseline_seed{active_seed}", f"jepa_context_encoder_{cfg['backbone']}.pt")
@@ -849,10 +918,10 @@ def main():
             enable_boundary_loss=enable_boundary_loss,
             gdl_type=gdl_type,
             teacher_model=teacher_model,
-            enable_kd=enable_kd
+            enable_kd=enable_kd,
+            kd_weight=kd_weight
         )
-        with open(os.path.join(run_dir, "results.json"), 'w') as f:
-            json.dump({"phase": phase, "best_mIoU": score, "val_mIoU_checkpoint": score}, f, indent=4)
+        atomic_json_save({"phase": phase, "best_mIoU": score, "val_mIoU_checkpoint": score}, os.path.join(run_dir, "results.json"))
         return
 
     MAX_EPOCHS = int(cfg['epochs'].get(phase, cfg['epochs']['default']))
@@ -891,6 +960,7 @@ def main():
                 param.requires_grad = True
 
     optimizer = build_llrd_optimizer(model, lr, weight_decay, llrd_decay, phase)
+    scheduler = build_cosine_scheduler(optimizer, max_epochs=MAX_EPOCHS, min_lr_ratio=min_lr_ratio)
 
     criterion = AlphaBalancedFocalGDLLoss(
         num_classes=NUM_CLASSES,
@@ -905,10 +975,12 @@ def main():
     active_hparams = {
         **ablation_cfg,
         "lr": lr,
+        "min_lr_ratio": min_lr_ratio,
         "weight_decay": weight_decay,
         "gamma": gamma,
         "dice_weight": dice_weight,
         "boundary_weight": boundary_weight,
+        "kd_weight": kd_weight,
         "batch_size": cfg['batch_size'],
         "use_lora": use_lora,
         "lora_r": lora_r,
@@ -933,20 +1005,23 @@ def main():
     start_epoch = 0
     patience_counter = int(state.get("patience_counter", 0))
 
-    if state["is_resume"]:
-        checkpoint_path = os.path.join(run_dir, "checkpoint.pt")
-        if os.path.exists(checkpoint_path):
-            checkpoint = torch.load(checkpoint_path, map_location=DEVICE, weights_only=True)
-            model.load_state_dict(checkpoint['model_state_dict'], strict=True)
-            try:
-                optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-            except ValueError:
-                pass
-            start_epoch = int(checkpoint['epoch'])
-            state["best_miou"] = float(checkpoint['best_miou'])
-            state["best_train_loss"] = checkpoint.get('best_train_loss', state.get("best_train_loss"))
-            state["best_val_loss"] = checkpoint.get('best_val_loss', state.get("best_val_loss"))
-            patience_counter = int(checkpoint.get('patience_counter', 0))
+    if state["is_resume"] and os.path.exists(checkpoint_path):
+        checkpoint = torch.load(checkpoint_path, map_location=DEVICE, weights_only=True)
+        model.load_state_dict(checkpoint['model_state_dict'], strict=True)
+        try:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        except ValueError:
+            pass
+        start_epoch = int(checkpoint['epoch'])
+        if 'scheduler_state_dict' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        else:
+            for _ in range(start_epoch):
+                scheduler.step()
+        state["best_miou"] = float(checkpoint['best_miou'])
+        state["best_train_loss"] = checkpoint.get('best_train_loss', state.get("best_train_loss"))
+        state["best_val_loss"] = checkpoint.get('best_val_loss', state.get("best_val_loss"))
+        patience_counter = int(checkpoint.get('patience_counter', 0))
 
     avg_train_loss = 0.0
     avg_val_loss = 0.0
@@ -954,6 +1029,9 @@ def main():
     for epoch in range(start_epoch, MAX_EPOCHS):
         model.train()
         train_loss_sum = 0.0
+        train_seg_sum = 0.0
+        train_kd_sum = 0.0
+        kd_steps = 0
 
         optimizer.zero_grad(set_to_none=True)
         loop = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{MAX_EPOCHS} [{phase}]")
@@ -964,14 +1042,17 @@ def main():
 
             with autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
                 pred_seg, s_feats = model(x_full, return_features=True)
-                loss = criterion(pred_seg, seg_mask)
+                loss_seg = criterion(pred_seg, seg_mask)
+                loss = loss_seg
 
                 if enable_kd and teacher_model is not None:
                     with torch.no_grad():
                         _, t_feats = teacher_model(x_full, return_features=True)
                     loss_kd, valid_stages = feature_distillation_loss(s_feats, t_feats)
                     if valid_stages > 0:
-                        loss = (0.5 * loss) + (0.5 * loss_kd)
+                        loss = loss_seg + (kd_weight * loss_kd)
+                        train_kd_sum += loss_kd.item()
+                        kd_steps += 1
 
                 scaled_loss = loss / accum_steps
 
@@ -990,10 +1071,23 @@ def main():
 
             step_loss_val = loss.item()
             train_loss_sum += step_loss_val
-            loop.set_postfix(loss=f"{step_loss_val:.4f}")
+            train_seg_sum += loss_seg.item()
+            loop.set_postfix(
+                loss=f"{step_loss_val:.4f}",
+                lr=f"{optimizer.param_groups[0]['lr']:.2e}"
+            )
 
-        avg_train_loss = train_loss_sum / max(1, len(train_loader))
+        current_base_lr = optimizer.param_groups[0]['lr']
+        scheduler.step()
+
+        n_train_batches = max(1, len(train_loader))
+        avg_train_loss = train_loss_sum / n_train_batches
+        avg_seg_loss = train_seg_sum / n_train_batches
         writer.add_scalar("Loss/Train", avg_train_loss, epoch)
+        writer.add_scalar("Loss/Train_Seg", avg_seg_loss, epoch)
+        writer.add_scalar("LR/Base", current_base_lr, epoch)
+        if kd_steps > 0:
+            writer.add_scalar("Loss/Train_KD", train_kd_sum / kd_steps, epoch)
 
         model.eval()
         val_loss_sum = 0.0
@@ -1049,14 +1143,14 @@ def main():
             'epoch': epoch + 1,
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
+            'scheduler_state_dict': scheduler.state_dict(),
             'best_miou': state["best_miou"],
             'best_train_loss': state["best_train_loss"],
             'best_val_loss': state["best_val_loss"],
             'patience_counter': patience_counter
-        }, os.path.join(run_dir, "checkpoint.pt"))
+        }, checkpoint_path)
 
-        with open(os.path.join(run_dir, "state.json"), 'w') as f:
-            json.dump(state, f, indent=4)
+        atomic_json_save(state, os.path.join(run_dir, "state.json"))
 
         if patience_counter >= early_stop_patience:
             print(f"\n[*] Active Early Stopping Triggered at Epoch {epoch + 1} (Best Val mIoU: {state['best_miou']:.4f}).")
@@ -1065,13 +1159,16 @@ def main():
     cam_extractor.remove_hooks()
     writer.close()
 
+    best_train_loss = state["best_train_loss"] if state.get("best_train_loss") is not None else avg_train_loss
+    best_val_loss = state["best_val_loss"] if state.get("best_val_loss") is not None else avg_val_loss
+
     results_payload = {
         "phase": phase,
         "hyperparameters": active_hparams,
         "val_mIoU_checkpoint": state.get("best_miou", 0.0),
         "best_mIoU": state.get("best_miou", 0.0),
-        "final_train_loss": state.get("best_train_loss", avg_train_loss),
-        "final_val_loss": state.get("best_val_loss", avg_val_loss),
+        "final_train_loss": best_train_loss,
+        "final_val_loss": best_val_loss,
         "last_epoch_train_loss": avg_train_loss,
         "last_epoch_val_loss": avg_val_loss,
     }
@@ -1123,8 +1220,7 @@ def main():
             "base_test_mIoU": final_base_miou,
         })
 
-    with open(os.path.join(run_dir, "results.json"), 'w') as f:
-        json.dump(results_payload, f, indent=4)
+    atomic_json_save(results_payload, os.path.join(run_dir, "results.json"))
 
 
 if __name__ == '__main__':

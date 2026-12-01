@@ -21,6 +21,11 @@ import models
 
 warnings.filterwarnings("ignore", message=".*n_jobs value 1 overridden.*")
 
+# Ablation variants that require a specific non-default control to avoid confounding factors
+CUSTOM_CONTROL_PAIRS = {
+    "Ablation_NoDynamicLoRA": "Ablation_WithLoRA",
+}
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="TMLPN Unified CVPR Evaluation & Latent Visualization Engine")
@@ -30,7 +35,26 @@ def parse_args():
     parser.add_argument("--img_width", type=int, default=640, help="Evaluation image width")
     parser.add_argument("--samples", type=int, default=8000, help="Max spatial tokens to sample per latent projection")
     parser.add_argument("--skip_latents", action="store_true", help="Flag to bypass heavy UMAP/t-SNE rendering")
+    parser.add_argument(
+        "--all_phases",
+        action="store_true",
+        help="Render Stage-2 UMAP/t-SNE manifolds for all phases (Baseline/Hpo/Hero/Microtune) instead of Microtune only"
+    )
+    parser.add_argument(
+        "--ablation_backbone",
+        type=str,
+        default=None,
+        help="Explicitly filter ablation statistics to a single backbone when multiple ablation backbones exist on disk"
+    )
     return parser.parse_args()
+
+
+def atomic_json_save(obj, path: str) -> None:
+    """Prevents truncated JSON evaluation summaries if the process is terminated mid-write."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(obj, f, indent=4)
+    os.replace(tmp_path, path)
 
 
 def sample_std(values: list) -> float:
@@ -342,7 +366,7 @@ def main():
     # STAGE 1: METRICS & STATISTICAL ANALYSIS
     # ---------------------------------------------------------
     primary_baselines, ablation_trials = {}, {}
-    ablation_backbone_detected = None
+    ablation_backbones_seen = set()
 
     run_folder_pattern = re.compile(r"^(.+?)_(baseline|Control_Optimal|Ablation_.+|LoRA_.+)_seed(\d+)$")
     json_files = sorted(glob.glob(os.path.join(base_dir, "*", "*", "results.json")))
@@ -372,10 +396,25 @@ def main():
             if trial_base_name == "baseline":
                 primary_baselines.setdefault(backbone, {}).setdefault(phase, {})[seed] = record
             elif phase == "microtune":
-                ablation_backbone_detected = backbone
+                if args.ablation_backbone and backbone != args.ablation_backbone:
+                    continue
+                ablation_backbones_seen.add(backbone)
                 ablation_trials.setdefault(trial_base_name, {})[seed] = record
         else:
             primary_baselines.setdefault(isolated_backbone, {}).setdefault(phase, {})["42"] = record
+
+    if len(ablation_backbones_seen) > 1:
+        raise RuntimeError(
+            f"[-] CRITICAL: Multiple ablation backbones detected under {base_dir}: "
+            f"{sorted(ablation_backbones_seen)}. Pass `--ablation_backbone <name>` or archive stale "
+            f"ablation folders to prevent silent cross-backbone trial collisions."
+        )
+
+    ablation_backbone_detected = (
+        args.ablation_backbone
+        if args.ablation_backbone
+        else (next(iter(ablation_backbones_seen)) if ablation_backbones_seen else None)
+    )
 
     # Load any explicitly skipped degenerate ablations (e.g., self-distillation Ablation_NoKD)
     skipped_ablations = {}
@@ -443,13 +482,21 @@ def main():
         }
 
         if trial_name == control_key:
+            stat_entry["reference_variant"] = control_key
             stat_entry["test_type"] = "Reference"
             stat_entry["p_value_vs_control"] = "Reference"
             stat_entry["is_statistically_significant"] = "Reference"
         else:
-            common_seeds = sorted(set(control_seed_map.keys()) & set(seed_data.keys()))
+            # Use dedicated unconfounded reference control when defined and available
+            custom_ref = CUSTOM_CONTROL_PAIRS.get(trial_name)
+            ref_key = custom_ref if (custom_ref and custom_ref in ablation_trials) else control_key
+            ref_seed_map = ablation_trials.get(ref_key, {})
+            ref_scores = [m["mIoU"] for m in ref_seed_map.values()]
+            stat_entry["reference_variant"] = ref_key
+
+            common_seeds = sorted(set(ref_seed_map.keys()) & set(seed_data.keys()))
             if len(common_seeds) > 1:
-                c_vals = np.array([control_seed_map[s]["mIoU"] for s in common_seeds], dtype=np.float64)
+                c_vals = np.array([ref_seed_map[s]["mIoU"] for s in common_seeds], dtype=np.float64)
                 t_vals = np.array([seed_data[s]["mIoU"] for s in common_seeds], dtype=np.float64)
                 diffs = t_vals - c_vals
                 mean_diff = float(np.mean(diffs))
@@ -465,11 +512,11 @@ def main():
                     round(mean_diff - t_crit * se_diff, 4),
                     round(mean_diff + t_crit * se_diff, 4)
                 ]
-                if len(common_seeds) != len(scores) or len(common_seeds) != len(control_scores):
-                    print(f"[!] WARNING: Seed count mismatch for {trial_name} "
-                          f"(paired={len(common_seeds)}, trial={len(scores)}, control={len(control_scores)}).")
-            elif len(control_scores) > 1 and len(scores) > 1:
-                _, p_value = stats.ttest_ind(control_scores, scores, equal_var=False)
+                if len(common_seeds) != len(scores) or len(common_seeds) != len(ref_scores):
+                    print(f"[!] WARNING: Seed count mismatch for {trial_name} vs {ref_key} "
+                          f"(paired={len(common_seeds)}, trial={len(scores)}, ref={len(ref_scores)}).")
+            elif len(ref_scores) > 1 and len(scores) > 1:
+                _, p_value = stats.ttest_ind(ref_scores, scores, equal_var=False)
                 stat_entry["test_type"] = "welch_t"
             else:
                 p_value = None
@@ -502,13 +549,13 @@ def main():
                 "mean_mIoU": None,
                 "std_dev": None,
                 "skipped_reason": meta.get("skipped_reason", "skipped"),
+                "reference_variant": None,
                 "test_type": "skipped",
                 "p_value_vs_control": None,
                 "is_statistically_significant": None
             }
 
-    with open(os.path.join(base_dir, "analysis.json"), 'w') as f:
-        json.dump(analysis_payload, f, indent=4)
+    atomic_json_save(analysis_payload, os.path.join(base_dir, "analysis.json"))
 
     vis_dir = os.path.join(base_dir, "analysis_plots")
     generate_metric_visualizations(primary_baselines, analysis_payload["ablation_statistics"], vis_dir)
@@ -531,7 +578,7 @@ def main():
 
     print(f"\n[ ABLATION MATRIX STATISTICS (Target: {ablation_backbone_detected} | N={len(control_scores)} Seeds, Paired-t + BH-FDR) ]")
     print(f"{'Ablation Variant':<30} | {'Mean ± Std':<17} | {'Δ (95% CI)':<21} | {'p-val (FDR)':<11} | {'Sig'}")
-    print("-" * 96)
+    print("-" * 108)
     for trial, s_data in analysis_payload["ablation_statistics"].items():
         if s_data.get("skipped_reason"):
             print(f"{trial:<30} | {'SKIPPED':<17} | {'---':<21} | {'---':<11} | {s_data['skipped_reason']}")
@@ -543,7 +590,9 @@ def main():
             ci = s_data.get("paired_ci_95")
             diff_str = f"{s_data['paired_mean_diff']:+.4f} [{ci[0]:+.3f},{ci[1]:+.3f}]" if ci else "N/A"
             stars = significance_stars(s_data.get("p_value_vs_control"), s_data.get("is_statistically_significant"))
-            sig_str = f"{s_data.get('is_statistically_significant')} {stars}".strip()
+            ref_var = s_data.get("reference_variant", control_key)
+            ref_note = f" (vs {ref_var.replace('Ablation_', '')})" if ref_var != control_key else ""
+            sig_str = f"{s_data.get('is_statistically_significant')} {stars}{ref_note}".strip()
             print(f"{trial:<30} | {mu_sigma:<17} | {diff_str:<21} | {str(s_data.get('p_value_vs_control')):<11} | {sig_str}")
 
     # ---------------------------------------------------------
@@ -554,7 +603,8 @@ def main():
         return
 
     print("\n" + "=" * 96)
-    print("🌌 INITIALIZING MANIFOLD PROJECTION ENGINE (FULL-TEST UNIFORM UMAP / t-SNE)")
+    phase_scope = "ALL PHASES" if args.all_phases else "MICROTUNE ONLY (pass --all_phases for all)"
+    print(f"🌌 INITIALIZING MANIFOLD PROJECTION ENGINE (FULL-TEST UNIFORM UMAP / t-SNE | {phase_scope})")
     print("=" * 96)
 
     configure_dark_mode()
@@ -599,12 +649,17 @@ def main():
         run_name = os.path.basename(os.path.dirname(wf))
         parent_backbone_folder = os.path.basename(os.path.dirname(os.path.dirname(wf)))
 
+        if not args.all_phases and not run_name.lower().endswith("_microtune"):
+            continue
+
         if "seed" in parent_backbone_folder and "seed42" not in parent_backbone_folder:
             continue
 
         match = run_folder_pattern.match(parent_backbone_folder)
         if match:
             backbone, trial_base, seed = match.groups()
+            if args.ablation_backbone and trial_base != "baseline" and backbone != args.ablation_backbone:
+                continue
             trial_name = f"{trial_base}_seed{seed}"
         else:
             backbone = parent_backbone_folder
@@ -616,7 +671,7 @@ def main():
             if os.path.exists(fallback_p1):
                 p1_weights = fallback_p1
             else:
-                print(f"[!] NOTICE: No Phase 1 weights found for {folder_tag if 'folder_tag' in locals() else parent_backbone_folder}; rendering Phase 2 only.")
+                print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only.")
                 p1_weights = None
         runs_to_process.append((p1_weights, wf, backbone, parent_backbone_folder, run_name))
 

@@ -220,8 +220,10 @@ class LoRALinear(nn.Module):
         nn.init.zeros_(self.lora_B)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        scaling = self.lora_alpha / self.r
-        return self.original_layer(x) + (x @ self.lora_A @ self.lora_B) * scaling
+        base_out = self.original_layer(x)
+        scaling = (self.lora_alpha / self.r).to(dtype=base_out.dtype)
+        lora_out = ((x @ self.lora_A) @ self.lora_B).to(dtype=base_out.dtype) * scaling
+        return base_out + lora_out
 
 
 def apply_lora_to_mit(model: nn.Module, r: int = 8, alpha: float = 16.0) -> None:

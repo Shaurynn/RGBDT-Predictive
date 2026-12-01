@@ -220,12 +220,16 @@ class JEPAPretrainDataset(BaseRGBDTDataset):
 
         return mask
 
-    def _generate_random_patch_mask(self, h: int, w: int, patch_size: int = 32,
-                                    mask_ratio: float = None) -> torch.Tensor:
+    def _generate_random_patch_mask(self, h: int, w: int, patch_size: int = 32, mask_ratio: float = None) -> torch.Tensor:
         """
         Generates random non-overlapping patches aligned with the MiT Stage-4 (stride 32)
         latent grid so every masked pixel patch maps 1-to-1 to a target latent token.
         """
+        if h % patch_size != 0 or w % patch_size != 0:
+            raise ValueError(
+                f"[-] CRITICAL: Image dimensions ({h}x{w}) must be exact multiples of "
+                f"patch_size={patch_size} to prevent unmasked border strips."
+            )
         ratio = self.mask_ratio if mask_ratio is None else mask_ratio
         mask = torch.zeros((1, h, w), dtype=torch.float32)
         num_patches_h, num_patches_w = h // patch_size, w // patch_size

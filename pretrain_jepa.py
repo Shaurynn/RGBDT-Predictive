@@ -36,7 +36,8 @@ def atomic_torch_save(obj, path: str) -> None:
 
 
 def compute_vicreg_regularization(z_online: torch.Tensor, variance_type: str = 'spatial',
-                                  enable_covariance: bool = True, eps: float = 1e-4) -> torch.Tensor:
+                                  enable_covariance: bool = True, eps: float = 1e-4,
+                                  return_components: bool = False):
     """
     Computes Variance and Covariance regularization in float32 on unnormalized online
     encoder representations (z_context) to directly prevent encoder dimensional collapse.
@@ -44,12 +45,13 @@ def compute_vicreg_regularization(z_online: torch.Tensor, variance_type: str = '
     """
     z_online = z_online.float()
     B, C, _, _ = z_online.shape
+    zero = torch.tensor(0.0, device=z_online.device)
 
     if variance_type == 'spatial':
         flat = z_online.permute(1, 0, 2, 3).reshape(C, -1)
         N = flat.shape[1]
         if N <= 1:
-            return torch.tensor(0.0, device=z_online.device)
+            return (zero, zero, zero) if return_components else zero
 
         std = torch.sqrt(flat.var(dim=1) + eps)
         loss_var = torch.mean(F.relu(1.0 - std))
@@ -60,14 +62,15 @@ def compute_vicreg_regularization(z_online: torch.Tensor, variance_type: str = '
             off_diag_mask = ~torch.eye(C, dtype=torch.bool, device=z_online.device)
             loss_cov = (cov_matrix[off_diag_mask] ** 2).sum() / C
         else:
-            loss_cov = torch.tensor(0.0, device=z_online.device)
+            loss_cov = zero
 
-        return loss_var + (0.05 * loss_cov)
+        loss_reg = loss_var + (0.05 * loss_cov)
+        return (loss_reg, loss_var, loss_cov) if return_components else loss_reg
 
     elif variance_type == 'batch':
         pooled = z_online.mean(dim=(2, 3))
         if B <= 1:
-            return torch.tensor(0.0, device=z_online.device)
+            return (zero, zero, zero) if return_components else zero
 
         std = torch.sqrt(pooled.var(dim=0) + eps)
         loss_var = torch.mean(F.relu(1.0 - std))
@@ -78,11 +81,12 @@ def compute_vicreg_regularization(z_online: torch.Tensor, variance_type: str = '
             off_diag_mask = ~torch.eye(C, dtype=torch.bool, device=z_online.device)
             loss_cov = (cov_matrix[off_diag_mask] ** 2).sum() / C
         else:
-            loss_cov = torch.tensor(0.0, device=z_online.device)
+            loss_cov = zero
 
-        return loss_var + (0.05 * loss_cov)
+        loss_reg = loss_var + (0.05 * loss_cov)
+        return (loss_reg, loss_var, loss_cov) if return_components else loss_reg
 
-    return torch.tensor(0.0, device=z_online.device)
+    return (zero, zero, zero) if return_components else zero
 
 
 def main():
@@ -108,6 +112,7 @@ def main():
     enable_scse = ablation_cfg.get('enable_scse', True)
     enable_modality_dropout = ablation_cfg.get('enable_modality_dropout', True)
     modality_dropout_prob = cfg.get('modality_dropout_prob', 0.15) if enable_modality_dropout else 0.0
+    vicreg_weight = float(cfg.get('jepa', {}).get('vicreg_weight', 0.1))
 
     weight_dir = os.path.join("weights", model_name, dataset_name, trial_name)
     os.makedirs(weight_dir, exist_ok=True)
@@ -126,7 +131,7 @@ def main():
     print(f"[*] Target Architecture Namespace      : {model_name}")
     print(f"[*] Modality Isolated Stem (1x1 Dirac) : {enable_isolation} (Dirac: {enable_dirac})")
     print(f"[*] Dynamic Cross-Modal Gating (scSE)  : {enable_scse}")
-    print(f"[*] Variance Regularization Topology   : {variance_type.upper()} (Applied to z_context)")
+    print(f"[*] Variance Regularization Topology   : {variance_type.upper()} (Applied to z_context, w={vicreg_weight})")
     print(f"[*] Masking Strategy                   : {mask_strategy.upper()}")
     print(f"[*] Context Consistency Evaluated      : {enable_context}")
     print(f"[*] Covariance Penalty Evaluated       : {enable_covariance}")
@@ -216,6 +221,11 @@ def main():
     for epoch in range(start_epoch, total_epochs):
         model.train()
         epoch_loss = 0.0
+        epoch_target = 0.0
+        epoch_context = 0.0
+        epoch_var = 0.0
+        epoch_cov = 0.0
+        epoch_phys = 0.0
 
         loop = tqdm(dataloader, desc=f"Epoch {epoch + 1}/{total_epochs} [Pre-Train]")
         for batch in loop:
@@ -232,26 +242,29 @@ def main():
             z_pred_f = z_pred.float()
             z_target_f = z_target.float()
             z_context_f = z_context.float()
-            mask_exp = latent_mask.expand(-1, z_pred_f.shape[1], -1, -1)
 
             # 1. VICReg directly on unnormalized online encoder representations (z_context)
-            loss_reg = compute_vicreg_regularization(
+            loss_reg, loss_var, loss_cov = compute_vicreg_regularization(
                 z_context_f,
                 variance_type=variance_type,
-                enable_covariance=enable_covariance
+                enable_covariance=enable_covariance,
+                return_components=True
             )
 
-            # 2. L2-Normalized Direction-Aligned Latent Prediction Loss
+            # 2. Channel-Summed Cosine MSE on Unit Hypersphere (2 - 2*cos_sim in [0, 4])
+            # Eliminates 1/C channel-averaging under-scaling (512x at Stage 4).
             z_pred_norm = F.normalize(z_pred_f, dim=1, eps=1e-8)
             z_target_norm = F.normalize(z_target_f, dim=1, eps=1e-8)
+            per_token_mse = ((z_pred_norm - z_target_norm) ** 2).sum(dim=1)  # [B, H, W]
+            mask_2d = latent_mask.squeeze(1) > 0.5  # [B, H, W]
 
-            if (mask_exp == 1).any():
-                loss_target = F.mse_loss(z_pred_norm[mask_exp == 1], z_target_norm[mask_exp == 1])
+            if mask_2d.any():
+                loss_target = per_token_mse[mask_2d].mean()
             else:
-                loss_target = F.mse_loss(z_pred_norm, z_target_norm)
+                loss_target = per_token_mse.mean()
 
-            if enable_context and (mask_exp == 0).any():
-                loss_context = F.mse_loss(z_pred_norm[mask_exp == 0], z_target_norm[mask_exp == 0])
+            if enable_context and (~mask_2d).any():
+                loss_context = per_token_mse[~mask_2d].mean()
             else:
                 loss_context = torch.tensor(0.0, device=DEVICE)
 
@@ -264,7 +277,7 @@ def main():
             else:
                 loss_physics = torch.tensor(0.0, device=DEVICE)
 
-            loss = loss_target + (0.5 * loss_context) + (0.1 * loss_reg) + loss_physics
+            loss = loss_target + (0.5 * loss_context) + (vicreg_weight * loss_reg) + loss_physics
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -276,13 +289,26 @@ def main():
 
             global_step += 1
             epoch_loss += loss.item()
+            epoch_target += loss_target.item()
+            epoch_context += loss_context.item()
+            epoch_var += loss_var.item()
+            epoch_cov += loss_cov.item()
+            epoch_phys += loss_physics.item()
             loop.set_postfix(
                 loss=f"{loss.item():.4f}",
+                tgt=f"{loss_target.item():.3f}",
+                reg=f"{loss_reg.item():.3f}",
                 lr=f"{scheduler.get_last_lr()[0]:.2e}",
                 tau=f"{current_tau:.5f}"
             )
 
-        print(f"Epoch {epoch + 1}/{total_epochs} | Latent Objective Loss: {epoch_loss / len(dataloader):.4f}")
+        n_batches = len(dataloader)
+        print(
+            f"Epoch {epoch + 1}/{total_epochs} | Total: {epoch_loss / n_batches:.4f} | "
+            f"Target: {epoch_target / n_batches:.4f} | Ctx: {epoch_context / n_batches:.4f} | "
+            f"Var: {epoch_var / n_batches:.4f} | Cov: {epoch_cov / n_batches:.4f} | "
+            f"Phys: {epoch_phys / n_batches:.5f}"
+        )
 
         is_completed = (epoch + 1) >= total_epochs
         checkpoint = {
