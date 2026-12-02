@@ -1,0 +1,22 @@
+[*] Initiating TMLPN_Downstream_v3 MLOps Orchestration Pipeline for Dataset: MM5
+Traceback (most recent call last):
+
+======================================================================
+  File "D:\Code\RGBDT-Predictive\ml_pipeline.py", line 434, in run_pipeline
+    print(f"\u2699\ufe0f INITIATING CYCLE: Backbone [{backbone}] | Seed: {seed}")
+  File "C:\Users\great\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 0-1: character maps to <undefined>
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\Code\RGBDT-Predictive\ml_pipeline.py", line 591, in <module>
+    run_pipeline(
+  File "D:\Code\RGBDT-Predictive\ml_pipeline.py", line 576, in run_pipeline
+    print(f"\n[-] CRITICAL PIPELINE FAILURE:\n{error_trace}")
+  File "C:\Users\great\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 159-160: character maps to <undefined>

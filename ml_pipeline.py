@@ -1,4 +1,5 @@
 import os
+import sys
 import glob
 import yaml
 import json
@@ -43,6 +44,19 @@ PHASE2_ONLY_KEYS = (
 KNOWN_ABLATION_KEYS = frozenset(PHASE1_KEYS) | frozenset(PHASE2_ONLY_KEYS)
 
 
+def configure_utf8_io() -> None:
+    """
+    Forces UTF-8 encoding and line buffering on stdout/stderr so piping on Windows
+    (e.g., PowerShell Tee-Object) never reverts to cp1252 or interleaves child logs.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 # ====================================================================================
 # --- NOTIFICATION & DURABLE ERROR LOGGING ---
 # ====================================================================================
@@ -52,9 +66,9 @@ def log_pipeline_error(subject: str, error_message: str, log_path: str = "pipeli
     try:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 72}\n[{timestamp}] {subject}\n{'=' * 72}\n{error_message}\n")
-        print(f"[*] Fatal error persisted to {log_path}")
+        print(f"[*] Fatal error persisted to {log_path}", flush=True)
     except Exception as e:
-        print(f"[-] CRITICAL: Failed to write error log {log_path}: {e}")
+        print(f"[-] CRITICAL: Failed to write error log {log_path}: {e}", flush=True)
 
 
 def send_alert_email(subject: str, error_message: str) -> None:
@@ -65,23 +79,29 @@ def send_alert_email(subject: str, error_message: str) -> None:
     recipient_email = os.getenv("ALERT_RECIPIENT")
 
     if not all([sender_email, sender_password, recipient_email]):
-        print("[!] WARNING: SMTP credentials missing in environment. Cannot send email alert.")
+        print("[!] WARNING: SMTP credentials missing in environment. Cannot send email alert.", flush=True)
         return
 
     msg = MIMEMultipart()
     msg['From'] = sender_email
     msg['To'] = recipient_email
     msg['Subject'] = f"[MLOps Pipeline Alert] {subject}"
-    msg.attach(MIMEText(f"The automated training pipeline has encountered a fatal error.\n\n{error_message}", 'plain'))
+    msg.attach(
+        MIMEText(
+            f"The automated training pipeline has encountered a fatal error.\n\n{error_message}",
+            'plain',
+            'utf-8'
+        )
+    )
 
     try:
         with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
             server.starttls()
             server.login(sender_email, sender_password)
             server.send_message(msg)
-        print(f"[+] Alert email successfully dispatched to {recipient_email}")
+        print(f"[+] Alert email successfully dispatched to {recipient_email}", flush=True)
     except Exception as e:
-        print(f"[-] CRITICAL: Failed to send email alert: {e}")
+        print(f"[-] CRITICAL: Failed to send email alert: {e}", flush=True)
 
 
 # ====================================================================================
@@ -141,7 +161,7 @@ def write_trial_configuration(base_config: dict, out_dir: str, backbone_name: st
     os.makedirs(out_dir, exist_ok=True)
     trial_cfg_path = os.path.join(out_dir, f"{model_name}_{backbone_name}_{trial_name}.yaml")
     tmp_path = f"{trial_cfg_path}.tmp"
-    with open(tmp_path, 'w') as f:
+    with open(tmp_path, 'w', encoding='utf-8') as f:
         yaml.dump(config, f, default_flow_style=False, sort_keys=False)
     os.replace(tmp_path, trial_cfg_path)
     return trial_cfg_path
@@ -149,11 +169,14 @@ def write_trial_configuration(base_config: dict, out_dir: str, backbone_name: st
 
 def build_deterministic_env(seed: int) -> dict:
     """
-    Injects process-level determinism variables BEFORE spawning child Python interpreters
-    (setting PYTHONHASHSEED inside an already-running process is a no-op).
+    Injects process-level determinism and UTF-8 I/O variables BEFORE spawning child Python
+    interpreters (setting PYTHONHASHSEED or PYTHONUTF8 inside a running process is a no-op).
     """
     env = os.environ.copy()
     env["PYTHONHASHSEED"] = str(seed)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    env["PYTHONUNBUFFERED"] = "1"
     env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
@@ -161,7 +184,7 @@ def build_deterministic_env(seed: int) -> dict:
 
 
 def execute_command(command: list, step_description: str, seed: int = 42, timeout: int = None) -> None:
-    print(f"\n>> [EXECUTING] {step_description}")
+    print(f"\n>> [EXECUTING] {step_description}", flush=True)
     result = subprocess.run(command, text=True, env=build_deterministic_env(seed), timeout=timeout)
     if result.returncode != 0:
         raise RuntimeError(f"Command failed with exit code {result.returncode}: {' '.join(command)}")
@@ -231,7 +254,7 @@ def clear_skipped_ablations_for_backbone(model_name: str, dataset_name: str, bac
     if not os.path.exists(skip_path):
         return
     try:
-        with open(skip_path, "r") as f:
+        with open(skip_path, "r", encoding="utf-8") as f:
             payload = json.load(f)
     except json.JSONDecodeError:
         payload = {}
@@ -241,7 +264,7 @@ def clear_skipped_ablations_for_backbone(model_name: str, dataset_name: str, bac
         if isinstance(v, dict) and v.get("backbone") != backbone
     }
     tmp_path = f"{skip_path}.tmp"
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(filtered, f, indent=4)
     os.replace(tmp_path, skip_path)
 
@@ -256,7 +279,7 @@ def record_skipped_ablation(model_name: str, dataset_name: str, trial_base_name:
     payload = {}
     if os.path.exists(skip_path):
         try:
-            with open(skip_path, "r") as f:
+            with open(skip_path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
         except json.JSONDecodeError:
             payload = {}
@@ -266,7 +289,7 @@ def record_skipped_ablation(model_name: str, dataset_name: str, trial_base_name:
         "skipped_reason": reason,
     }
     tmp_path = f"{skip_path}.tmp"
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=4)
     os.replace(tmp_path, skip_path)
 
@@ -303,7 +326,7 @@ def identify_optimal_backbone(dataset_name: str, backbones: list, seeds: list,
             fallback_val = -1.0
             for jf in json_files:
                 try:
-                    with open(jf, 'r') as f:
+                    with open(jf, 'r', encoding='utf-8') as f:
                         data = json.load(f)
                     phase = data.get("phase", "").lower()
                     val_score = data.get("val_mIoU_checkpoint", None)
@@ -339,13 +362,15 @@ def identify_optimal_backbone(dataset_name: str, backbones: list, seeds: list,
 
 def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Downstream_v3",
                  config_path: str = "config.yaml", step_timeout: int = None) -> None:
+    configure_utf8_io()
+
     legacy_dir = os.path.join("results", "TMLPN_Downstream")
     backup_dir = os.path.join("results", "TMLPN_Downstream_v1")
     if os.path.exists(legacy_dir) and not os.path.exists(backup_dir):
         print(f"[*] Detected legacy results. Securing directory to {backup_dir} ...")
         os.rename(legacy_dir, backup_dir)
 
-    with open(config_path, 'r') as f:
+    with open(config_path, 'r', encoding='utf-8') as f:
         base_config = yaml.safe_load(f)
 
     teacher_bb = base_config.get('phase2_downstream', {}).get('teacher_backbone', 'mit_b5')
@@ -573,13 +598,14 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
 
     except Exception:
         error_trace = traceback.format_exc()
-        print(f"\n[-] CRITICAL PIPELINE FAILURE:\n{error_trace}")
         log_pipeline_error(subject=f"Pipeline Halt ({model_name} | {dataset_name})", error_message=error_trace)
         send_alert_email(subject="Pipeline Halt", error_message=error_trace)
+        print(f"\n[-] CRITICAL PIPELINE FAILURE:\n{error_trace}", flush=True)
         raise
 
 
 if __name__ == "__main__":
+    configure_utf8_io()
     parser = argparse.ArgumentParser(description="MLOps Training Orchestrator")
     parser.add_argument("--dataset", type=str, default="MM5", help="Target dataset name")
     parser.add_argument("--model", type=str, default="TMLPN_Downstream_v3", help="Target architecture namespace")
