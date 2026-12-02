@@ -9,12 +9,14 @@ import torch.nn.functional as F
 
 import models
 import ml_pipeline
+from dataset_jepa import JEPAPretrainDataset
 from pretrain_jepa import compute_vicreg_regularization
 from analyse_results import compute_safe_projection_params, extract_modality_embeddings
 from train_downstream import (
     AlphaBalancedFocalGDLLoss,
     feature_distillation_loss,
     build_llrd_optimizer,
+    build_cosine_scheduler,
     load_phase1_encoder_weights,
     SegmentationGradCAM,
     export_to_onnx,
@@ -45,7 +47,7 @@ def make_stride32_mask(batch_size: int, h: int, w: int, mask_ratio: float, devic
 
 
 # ====================================================================================
-# TEST 1: STEM PHYSICAL CALIBRATION & MODALITY DROPOUT STABILITY
+# TEST 1: STEM DUAL-SCALE CALIBRATION, T16 BFLOAT16 SURVIVAL & DROPOUT STABILITY
 # ====================================================================================
 
 def test_stem_calibration_and_dropout(device: torch.device):
@@ -55,6 +57,10 @@ def test_stem_calibration_and_dropout(device: torch.device):
         nn.Conv2d(3, 64, kernel_size=7, stride=4, padding=3), enable_dirac=True, enable_scse=True
     ).to(device)
 
+    assert stem_no_scse.depth_therm_proj.in_channels == 4, (
+        f"Expected 4-channel dual-scale physical stem, got in_channels={stem_no_scse.depth_therm_proj.in_channels}"
+    )
+
     init_therm_gain = float((2.0 * torch.sigmoid(stem_no_scse.therm_scale)).item())
     assert abs(init_therm_gain - 1.0) < 1e-6, f"Expected initial thermal gain 1.0, got {init_therm_gain}"
 
@@ -63,11 +69,60 @@ def test_stem_calibration_and_dropout(device: torch.device):
     out = stem_no_scse(x)
     assert torch.allclose(rgb_f + dt_f, out, atol=1e-6), "forward_split() diverged from forward()!"
 
-    # Extreme Modality Dropout: 100% zero Depth and 100% zero Thermal
+    # 1A. MM5 T16 narrow-span quantization survival under bfloat16 autocast
+    # Measured MM5 T16 p1-p99 span: [18241, 18411] / 65535 (0.0026 full-scale span)
+    d_mm5 = torch.linspace(504.0, 1380.0, 128, device=device).view(1, 1, 128, 1).expand(2, 1, 128, 128) / 10000.0
+    t_lr = torch.linspace(18241.0, 18411.0, 128, device=device).view(1, 1, 1, 128).expand(2, 1, 128, 128) / 65535.0
+    t_rl = torch.flip(t_lr, dims=[3])
+
+    raw_bf16_levels = torch.unique(t_lr.to(torch.bfloat16)).numel()
+    assert raw_bf16_levels <= 2, f"Expected raw T16 bfloat16 collapse (<=2 levels), got {raw_bf16_levels}"
+
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+        cal_lr = stem_no_scse._calibrate_physical_streams(d_mm5, t_lr)
+        assert cal_lr.shape == (2, 4, 128, 128), f"Unexpected calibrated shape: {cal_lr.shape}"
+        assert cal_lr.dtype == torch.float32, f"Expected float32 calibration output, got {cal_lr.dtype}"
+
+        t_fine = cal_lr[:, 3:4, :, :]
+        cal_bf16_levels = torch.unique(t_fine.to(torch.bfloat16)).numel()
+        assert cal_bf16_levels >= 80, (
+            f"In-graph float32 dual-scale calibration failed to preserve T16 resolution "
+            f"under bfloat16 (only {cal_bf16_levels} unique values)!"
+        )
+
+        rgb_shared = x[:, :3, :, :]
+        _, dt_lr = stem_no_scse.forward_split(torch.cat([rgb_shared, d_mm5, t_lr], dim=1))
+        _, dt_rl = stem_no_scse.forward_split(torch.cat([rgb_shared, d_mm5, t_rl], dim=1))
+        dt_diff = (dt_lr.float() - dt_rl.float()).abs().max().item()
+        assert dt_diff > 1e-2, f"Narrow-span T16 gradient vanished in bfloat16 stem (max_diff={dt_diff:.2e})!"
+
+    # 1B. Extreme outlier clamping check (MM5 max D16=4368 mm, max T16=21663 raw)
+    d_spike = torch.full((1, 1, 128, 128), 794.0 / 10000.0, device=device)
+    d_spike[0, 0, 0, 0] = 4368.0 / 10000.0
+    t_spike = torch.full((1, 1, 128, 128), 18358.0 / 65535.0, device=device)
+    t_spike[0, 0, 0, 0] = 21663.0 / 65535.0
+    cal_spike = stem_no_scse._calibrate_physical_streams(d_spike, t_spike)
+    assert cal_spike[:, 1].abs().max().item() <= 4.0 + 1e-5, "d_fine exceeded [-4, 4] clamp on depth outlier!"
+    assert cal_spike[:, 3].abs().max().item() <= 4.0 + 1e-5, "t_fine exceeded [-4, 4] clamp on thermal outlier!"
+
+    # 1C. Constant zero-variance valid frame gradient stability under bfloat16 autocast
+    x_const = x.clone()
+    x_const[:, 3, :, :] = 0.08
+    x_const[:, 4, :, :] = 0.28
+    x_const.requires_grad_(True)
+    stem_scse.zero_grad(set_to_none=True)
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+        out_const = stem_scse(x_const)
+    assert torch.isfinite(out_const).all(), "Non-finite activations on zero-variance Depth+Thermal frame!"
+    out_const.sum().backward()
+    assert torch.isfinite(x_const.grad).all(), "Non-finite input gradients on zero-variance Depth+Thermal frame!"
+
+    # 1D. Extreme Modality Dropout: 100% zero Depth and 100% zero Thermal
     x_drop = x.clone()
     x_drop[:, 3, :, :] = 0.0
     x_drop[:, 4, :, :] = 0.0
     x_drop.requires_grad_(True)
+    stem_scse.zero_grad(set_to_none=True)
 
     out_drop = stem_scse(x_drop)
     assert torch.isfinite(out_drop).all(), "Non-finite activations under 100% Depth+Thermal dropout!"
@@ -107,6 +162,15 @@ def test_jepa_geometry_and_non_leakage(device: torch.device):
     pooled = F.adaptive_avg_pool2d(mask_hr, output_size=(4, 4))
     unique_vals = set(torch.unique(pooled).cpu().tolist())
     assert unique_vals.issubset({0.0, 1.0}), f"Non-binary stride-32 pooled mask values: {unique_vals}"
+
+    # Verify non-multiple-of-32 resolutions fail loudly in random patch masking
+    dummy_ds = object.__new__(JEPAPretrainDataset)
+    dummy_ds.mask_ratio = 0.60
+    try:
+        dummy_ds._generate_random_patch_mask(100, 100, patch_size=32)
+        raise AssertionError("_generate_random_patch_mask failed to reject non-multiple-of-32 resolution (100x100)!")
+    except ValueError:
+        pass
 
 
 # ====================================================================================
@@ -153,7 +217,7 @@ def test_phase1_jepa_and_vicreg_gradients(device: torch.device):
 
 
 # ====================================================================================
-# TEST 4: PHASE 1 -> PHASE 2 TRANSFER, LORA KEY REMAPPING & RANK/ALPHA SERIALIZATION
+# TEST 4: PHASE 1 -> PHASE 2 TRANSFER, LORA KEY REMAPPING & CHECKPOINT TOPOLOGY
 # ====================================================================================
 
 def test_phase1_to_phase2_and_lora_integrity(device: torch.device):
@@ -196,6 +260,17 @@ def test_phase1_to_phase2_and_lora_integrity(device: torch.device):
         )
         reloaded_alpha = next(v.item() for k, v in reloaded_lora.state_dict().items() if k.endswith('lora_alpha'))
         assert abs(reloaded_alpha - 24.0) < 1e-6, f"Custom lora_alpha lost on reload: expected 24.0, got {reloaded_alpha}"
+        assert reloaded_lora.context_encoder.patch_embed1.proj.depth_therm_proj.in_channels == 4, \
+            "Failed to reconstruct 4-channel dual-scale stem on checkpoint reload!"
+
+        # Verify LoRALinear preserves bfloat16 output dtype under autocast (no silent float32 upcast)
+        base_lin = nn.Linear(64, 64).to(device)
+        lora_lin = models.LoRALinear(base_lin, r=4, alpha=8.0).to(device)
+        x_ln = torch.randn(2, 16, 64, device=device, dtype=torch.float32)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+            lora_out = lora_lin(x_ln)
+        assert lora_out.dtype == torch.bfloat16, \
+            f"LoRALinear promoted output to {lora_out.dtype} under bfloat16 autocast!"
 
         # 4B. V1/V2 Phase 1 (enable_dirac=False, enable_scse=False) -> V1/V2 Phase 2 strict parity
         p1_legacy = models.MultimodalJEPA(backbone_name='mit_b1', isolated_stem=True, enable_dirac=False, enable_scse=False).to(device)
@@ -207,9 +282,23 @@ def test_phase1_to_phase2_and_lora_integrity(device: torch.device):
         load_phase1_encoder_weights(v1.context_encoder, p1_legacy_path, device)
         load_phase1_encoder_weights(v2.context_encoder, p1_legacy_path, device)
 
+        # 4C. Legacy 2-channel checkpoint auto-detection via instantiate_model_from_checkpoint
+        v3_2ch = models.TMLPN_Downstream_v3(
+            num_classes=6, backbone_name='mit_b1', isolated_stem=True, dual_scale_phys=False
+        ).to(device)
+        ckpt_2ch = os.path.join(tmpdir, "v3_legacy_2ch.pt")
+        torch.save(v3_2ch.state_dict(), ckpt_2ch)
+        reloaded_2ch = models.instantiate_model_from_checkpoint(
+            models.TMLPN_Downstream_v3, 6, 'mit_b1',
+            torch.load(ckpt_2ch, map_location=device, weights_only=True),
+            device, strict=True
+        )
+        assert reloaded_2ch.context_encoder.patch_embed1.proj.depth_therm_proj.in_channels == 2, \
+            "Failed to reconstruct legacy 2-channel stem from checkpoint!"
+
 
 # ====================================================================================
-# TEST 5: DOWNSTREAM V1/V2/V3 PARITY, LLRD & LOSS EDGE CASES
+# TEST 5: DOWNSTREAM V1/V2/V3 PARITY, LLRD, COSINE SCHEDULER & LOSS EDGE CASES
 # ====================================================================================
 
 def test_downstream_models_llrd_and_losses(device: torch.device):
@@ -263,9 +352,22 @@ def test_downstream_models_llrd_and_losses(device: torch.device):
         elif 'block1' in name:
             assert lr_by_param[id(p)] < base_lr, f"LLRD failed to decay {name}"
 
+    # Verify multiplicative cosine scheduler preserves exact inter-layer LLRD ratios across all epochs
+    scheduler = build_cosine_scheduler(opt, max_epochs=300, min_lr_ratio=0.01)
+    init_lrs = [g['lr'] for g in opt.param_groups]
+    init_ratio = min(init_lrs) / max(init_lrs)
+    for ep in range(1, 300):
+        scheduler.step()
+        if ep in (149, 299):
+            cur_lrs = [g['lr'] for g in opt.param_groups]
+            cur_ratio = min(cur_lrs) / max(cur_lrs)
+            assert abs(cur_ratio - init_ratio) < 1e-6, (
+                f"build_cosine_scheduler distorted LLRD ratio at epoch {ep}: {cur_ratio:.6f} != {init_ratio:.6f}"
+            )
+
 
 # ====================================================================================
-# TEST 6: CROSS-ABLATION TEACHER KD CHECKPOINT RECONSTRUCTION
+# TEST 6: CROSS-ABLATION TEACHER KD CHECKPOINT RECONSTRUCTION & O(1) SCALE
 # ====================================================================================
 
 def test_teacher_kd_checkpoint_loading(device: torch.device):
@@ -307,7 +409,8 @@ def test_teacher_kd_checkpoint_loading(device: torch.device):
 
         kd_loss, valid_stages = feature_distillation_loss(s_feats, t_feats)
         assert valid_stages == 4, f"Expected 4 aligned MiT stages, got {valid_stages}"
-        assert torch.isfinite(kd_loss) and kd_loss.item() > 0.0, f"Invalid KD loss: {kd_loss.item()}"
+        assert torch.isfinite(kd_loss) and 0.5 < kd_loss.item() < 3.5, \
+            f"Expected O(1) cosine-MSE KD loss in (0.5, 3.5), got {kd_loss.item():.4f}"
 
         kd_loss.backward()
         student_grad = sum(p.grad.abs().sum().item() for p in student.parameters() if p.grad is not None)
@@ -317,15 +420,26 @@ def test_teacher_kd_checkpoint_loading(device: torch.device):
 
 
 # ====================================================================================
-# TEST 7: TRUE SEGMENTATION GRAD-CAM HOOK VERIFICATION
+# TEST 7: GATED ZERO-RETENTION SEGMENTATION GRAD-CAM HOOK VERIFICATION
 # ====================================================================================
 
 def test_gradcam_hook(device: torch.device):
     model = models.TMLPN_Downstream_v3(num_classes=6, backbone_name='mit_b1').to(device)
     cam = SegmentationGradCAM(model, model.decode_head.linear_fuse[2])
-    x = make_synthetic_rgbdt(1, 128, 128, device)
 
+    # Verify gated hook retains zero activations or gradients during normal training passes
+    model.train()
+    x_train = make_synthetic_rgbdt(2, 128, 128, device)
+    out_train = model(x_train)
+    out_train.sum().backward()
+    assert cam.activations is None and cam.gradients is None, \
+        "SegmentationGradCAM leaked activations or gradients during model.train()!"
+    model.zero_grad(set_to_none=True)
+
+    x = make_synthetic_rgbdt(1, 128, 128, device)
     heatmap, logits = cam.generate_cam(x, target_class=1)
+    assert cam.activations is None and cam.gradients is None, \
+        "SegmentationGradCAM failed to clear activations/gradients after generate_cam()!"
     assert heatmap.shape == (32, 32), f"Unexpected Grad-CAM shape: {heatmap.shape}"
     assert np.isfinite(heatmap).all(), "Non-finite values in Grad-CAM heatmap!"
     assert heatmap.min() >= 0.0 and heatmap.max() <= 1.0 + 1e-5, f"Grad-CAM out of [0, 1]: [{heatmap.min()}, {heatmap.max()}]"
@@ -376,7 +490,12 @@ def test_onnx_export_and_parity(device: torch.device, opset: int = 16):
 
             ref_device = device if use_ort_cuda else torch.device('cpu')
             ref_model = model.to(ref_device).eval()
-            x_test = make_synthetic_rgbdt(2, 128, 128, ref_device)  # Dynamic batch axis (B=2 != trace B=1)
+
+            # Dynamic batch axis (B=2 != trace B=1): item 0 generic, item 1 realistic MM5 D16/T16 + zero borders
+            x_test = make_synthetic_rgbdt(2, 128, 128, ref_device)
+            x_test[1, 3] = (torch.rand(128, 128, device=ref_device) * (1380.0 - 504.0) + 504.0) / 10000.0
+            x_test[1, 4] = (torch.rand(128, 128, device=ref_device) * (18411.0 - 18241.0) + 18241.0) / 65535.0
+            x_test[1, 3:, :8, :] = 0.0
 
             with torch.no_grad():
                 pt_out = ref_model(x_test).cpu().numpy()
@@ -386,7 +505,7 @@ def test_onnx_export_and_parity(device: torch.device, opset: int = 16):
             mean_diff = float(np.mean(np.abs(pt_out - ort_out)))
             argmax_match = float(np.mean(np.argmax(pt_out, axis=1) == np.argmax(ort_out, axis=1))) * 100.0
             print(
-                f"    -> ONNXRuntime parity ({providers[0]}, B=2): "
+                f"    -> ONNXRuntime parity ({providers[0]}, B=2, incl. MM5 T16 narrow-span): "
                 f"max_abs_diff={max_diff:.2e} | mean_abs_diff={mean_diff:.2e} | argmax_match={argmax_match:.2f}%"
             )
             assert max_diff < 1e-4, f"PyTorch vs ONNXRuntime numerical mismatch: {max_diff}"
@@ -438,13 +557,13 @@ def main():
     print("=" * 76)
 
     tests = [
-        ("1. Stem Physical Calibration & Dropout Stability", lambda: test_stem_calibration_and_dropout(device)),
+        ("1. Dual-Scale Calibration, T16 bf16 Survival & Dropout", lambda: test_stem_calibration_and_dropout(device)),
         ("2. 2D PE Asymmetry, Stride-32 Mask & Non-Leakage", lambda: test_jepa_geometry_and_non_leakage(device)),
         ("3. Phase 1 MM-JEPA, Encoder VICReg Grads & EMA", lambda: test_phase1_jepa_and_vicreg_gradients(device)),
-        ("4. Phase 1->2 Transfer, LoRA Key Remap & Rank/Alpha", lambda: test_phase1_to_phase2_and_lora_integrity(device)),
+        ("4. Phase 1->2 Transfer, LoRA & 2ch/4ch Reload Parity", lambda: test_phase1_to_phase2_and_lora_integrity(device)),
         ("5. Downstream V1/V2/V3, LLRD & Loss Masking", lambda: test_downstream_models_llrd_and_losses(device)),
         ("6. Cross-Ablation Teacher KD Checkpoint Loading", lambda: test_teacher_kd_checkpoint_loading(device)),
-        ("7. True SegmentationGradCAM Feature Hook", lambda: test_gradcam_hook(device)),
+        ("7. Gated SegmentationGradCAM Feature Hook", lambda: test_gradcam_hook(device)),
         ("8. ONNX Export, Opset Check & Runtime Parity", lambda: test_onnx_export_and_parity(device, opset=args.opset)),
         ("9. Orchestrator & Analysis Invariants", lambda: test_orchestrator_and_analysis_invariants(device)),
     ]

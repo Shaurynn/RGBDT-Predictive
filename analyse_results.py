@@ -120,20 +120,33 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
             for phase in ["baseline", "hero", "microtune"]:
                 if phase in phases:
                     for _, metrics in phases[phase].items():
+                        val_metric = metrics.get("val_mIoU")
+                        plot_val = (
+                            float(val_metric)
+                            if isinstance(val_metric, (int, float)) and val_metric >= 0.0
+                            else float(metrics["mIoU"])
+                        )
                         trajectory_records.append({
                             "Backbone": backbone,
                             "Phase": phase.capitalize(),
-                            "mIoU": metrics["mIoU"]
+                            "mIoU": plot_val
                         })
 
         df_traj = pd.DataFrame(trajectory_records)
         if not df_traj.empty:
+            df_traj["Phase"] = pd.Categorical(
+                df_traj["Phase"],
+                categories=["Baseline", "Hero", "Microtune"],
+                ordered=True
+            )
+            df_traj = df_traj.sort_values("Phase")
             ax = sns.lineplot(
                 data=df_traj, x='Phase', y='mIoU', hue='Backbone',
-                marker='o', linewidth=2.5, markersize=8, palette='viridis'
+                marker='o', linewidth=2.5, markersize=8, palette='viridis',
+                errorbar='sd'
             )
-            ax.set_title("Architecture Progression Trajectory (Multi-Seed)", fontweight='bold')
-            ax.set_ylabel("Mean Intersection over Union (mIoU)")
+            ax.set_title("Architecture Progression Trajectory (Multi-Seed, Mean ± SD)", fontweight='bold')
+            ax.set_ylabel("Validation mIoU (val.csv, Base View)")
             ax.set_xlabel("Training Phase")
             plt.tight_layout()
             plt.savefig(os.path.join(output_dir, "phase_progression_trajectory.png"), dpi=200)
@@ -141,22 +154,29 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
 
     if ablation_stats:
         ablation_records = []
+        custom_refs_used = set()
         for trial, stats_data in ablation_stats.items():
             if stats_data.get("skipped_reason") or stats_data.get("mean_mIoU") is None:
                 continue
+            ref_var = stats_data.get("reference_variant", "Control_Optimal")
+            stars = significance_stars(
+                stats_data.get("p_value_vs_control"),
+                stats_data.get("is_statistically_significant")
+            )
+            if ref_var and ref_var != "Control_Optimal":
+                stars = f"{stars}†"
+                custom_refs_used.add(ref_var)
+
             ablation_records.append({
                 "Variant": trial.replace("Ablation_", "").replace("_", " "),
                 "Mean mIoU": stats_data["mean_mIoU"],
                 "Std Dev": stats_data["std_dev"],
-                "Stars": significance_stars(
-                    stats_data.get("p_value_vs_control"),
-                    stats_data.get("is_statistically_significant")
-                )
+                "Stars": stars
             })
 
         df_abl = pd.DataFrame(ablation_records)
         if not df_abl.empty:
-            plt.figure(figsize=(max(10, 0.9 * len(df_abl)), 6.5))
+            fig = plt.figure(figsize=(max(10, 0.9 * len(df_abl)), 6.8))
             ax = sns.barplot(x='Variant', y='Mean mIoU', hue='Variant', data=df_abl, palette='mako', legend=False)
             ax.errorbar(
                 x=range(len(df_abl)), y=df_abl['Mean mIoU'], yerr=df_abl['Std Dev'],
@@ -174,9 +194,20 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
                     (i, row['Mean mIoU'] + row['Std Dev']),
                     ha='center', va='bottom', fontsize=8.5, xytext=(0, 6), textcoords='offset points'
                 )
-            plt.tight_layout()
+
+            if custom_refs_used:
+                ref_names = ", ".join(sorted(r.replace("Ablation_", "") for r in custom_refs_used))
+                fig.text(
+                    0.5, 0.01,
+                    f"† Evaluated against unconfounded reference ({ref_names}) rather than Control Optimal.",
+                    ha='center', fontsize=9, style='italic'
+                )
+                plt.tight_layout(rect=[0, 0.04, 1, 1])
+            else:
+                plt.tight_layout()
+
             plt.savefig(os.path.join(output_dir, "ablation_statistics.png"), dpi=200)
-            plt.close()
+            plt.close(fig)
 
 
 # ====================================================================================
@@ -435,6 +466,13 @@ def main():
     ):
         ablation_trials[control_key] = primary_baselines[ablation_backbone_detected]["microtune"]
 
+    # Unconditionally anchor Control_Optimal first so it renders as Bar 0 and Row 0
+    if control_key in ablation_trials:
+        ablation_trials = {
+            control_key: ablation_trials[control_key],
+            **{k: v for k, v in ablation_trials.items() if k != control_key}
+        }
+
     analysis_payload = {
         "metadata": {
             "model": args.model,
@@ -450,7 +488,10 @@ def main():
         analysis_payload["primary_baselines"][bb] = {}
         for phase, seed_data in phases.items():
             scores = [m["mIoU"] for m in seed_data.values()]
-            val_scores = [m["val_mIoU"] for m in seed_data.values() if isinstance(m["val_mIoU"], (int, float))]
+            val_scores = [
+                m["val_mIoU"] for m in seed_data.values()
+                if isinstance(m["val_mIoU"], (int, float)) and m["val_mIoU"] >= 0.0
+            ]
             raw_t_loss = [m["train_loss"] for m in seed_data.values() if isinstance(m["train_loss"], (int, float))]
             raw_v_loss = [m["val_loss"] for m in seed_data.values() if isinstance(m["val_loss"], (int, float))]
             analysis_payload["primary_baselines"][bb][phase] = {
@@ -542,13 +583,20 @@ def main():
 
     # Document skipped trials AFTER BH-FDR so they never dilute corrected p-values
     for skipped_trial, meta in skipped_ablations.items():
+        if (
+            ablation_backbone_detected
+            and isinstance(meta, dict)
+            and meta.get("backbone")
+            and meta["backbone"] != ablation_backbone_detected
+        ):
+            continue
         if skipped_trial not in analysis_payload["ablation_statistics"]:
             analysis_payload["ablation_statistics"][skipped_trial] = {
                 "seeds_evaluated": 0,
                 "raw_scores": [],
                 "mean_mIoU": None,
                 "std_dev": None,
-                "skipped_reason": meta.get("skipped_reason", "skipped"),
+                "skipped_reason": meta.get("skipped_reason", "skipped") if isinstance(meta, dict) else "skipped",
                 "reference_variant": None,
                 "test_type": "skipped",
                 "p_value_vs_control": None,
@@ -560,21 +608,23 @@ def main():
     vis_dir = os.path.join(base_dir, "analysis_plots")
     generate_metric_visualizations(primary_baselines, analysis_payload["ablation_statistics"], vis_dir)
 
-    print("\n" + "=" * 96)
+    print("\n" + "=" * 98)
     print(f"📊 CVPR STATISTICAL SUMMARY: {args.model} | {args.dataset} (Unbiased Sample Std, ddof=1)")
-    print("=" * 96)
-    print(f"{'Backbone':<15} | {'Phase':<12} | {'Mean ± Std':<17} | {'Val mIoU':<10} | {'Train Loss':<10} | {'Val Loss':<10}")
-    print("-" * 96)
+    print("=" * 98)
+    print(f"{'Backbone':<15} | {'Phase':<12} | {'Reported mIoU ± Std':<19} | {'Val mIoU':<10} | {'Train Loss':<10} | {'Val Loss':<10}")
+    print("-" * 98)
     for bb in sorted(primary_baselines.keys()):
         for phase in ["baseline", "hero", "microtune"]:
             if phase in primary_baselines[bb]:
                 d = analysis_payload["primary_baselines"][bb][phase]
+                phase_label = "Microtune*" if phase == "microtune" else phase.capitalize()
                 mu_sigma = f"{d['mean_mIoU']:.4f} ± {d['std_dev']:.4f}"
                 v_miou = f"{d['mean_val_mIoU']:.4f}" if d['mean_val_mIoU'] is not None else "N/A"
                 t_loss = f"{d['mean_train_loss']:.4f}" if d['mean_train_loss'] is not None else "N/A"
                 v_loss = f"{d['mean_val_loss']:.4f}" if d['mean_val_loss'] is not None else "N/A"
-                print(f"{bb:<15} | {phase.capitalize():<12} | {mu_sigma:<17} | {v_miou:<10} | {t_loss:<10} | {v_loss:<10}")
-        print("-" * 96)
+                print(f"{bb:<15} | {phase_label:<12} | {mu_sigma:<19} | {v_miou:<10} | {t_loss:<10} | {v_loss:<10}")
+        print("-" * 98)
+    print("* Microtune Reported mIoU reflects Blind Test TTA (test.csv); Baseline/Hero reflect Val Base (val.csv).")
 
     print(f"\n[ ABLATION MATRIX STATISTICS (Target: {ablation_backbone_detected} | N={len(control_scores)} Seeds, Paired-t + BH-FDR) ]")
     print(f"{'Ablation Variant':<30} | {'Mean ± Std':<17} | {'Δ (95% CI)':<21} | {'p-val (FDR)':<11} | {'Sig'}")
@@ -602,10 +652,10 @@ def main():
         print("\n[*] Skipping heavy Latent Embedding renderings as requested.")
         return
 
-    print("\n" + "=" * 96)
+    print("\n" + "=" * 98)
     phase_scope = "ALL PHASES" if args.all_phases else "MICROTUNE ONLY (pass --all_phases for all)"
     print(f"🌌 INITIALIZING MANIFOLD PROJECTION ENGINE (FULL-TEST UNIFORM UMAP / t-SNE | {phase_scope})")
-    print("=" * 96)
+    print("=" * 98)
 
     configure_dark_mode()
 
@@ -652,7 +702,7 @@ def main():
         if not args.all_phases and not run_name.lower().endswith("_microtune"):
             continue
 
-        if "seed" in parent_backbone_folder and "seed42" not in parent_backbone_folder:
+        if "_seed" in parent_backbone_folder and not parent_backbone_folder.endswith("_seed42"):
             continue
 
         match = run_folder_pattern.match(parent_backbone_folder)
@@ -663,15 +713,20 @@ def main():
             trial_name = f"{trial_base}_seed{seed}"
         else:
             backbone = parent_backbone_folder
+            trial_base = "baseline"
             trial_name = "baseline"
 
         p1_weights = os.path.join("weights", args.model, args.dataset, trial_name, f"jepa_context_encoder_{backbone}.pt")
         if not os.path.exists(p1_weights):
-            fallback_p1 = os.path.join("weights", args.model, args.dataset, "baseline_seed42", f"jepa_context_encoder_{backbone}.pt")
-            if os.path.exists(fallback_p1):
-                p1_weights = fallback_p1
+            if trial_base in {"baseline", "Control_Optimal"}:
+                fallback_p1 = os.path.join("weights", args.model, args.dataset, "baseline_seed42", f"jepa_context_encoder_{backbone}.pt")
+                if os.path.exists(fallback_p1):
+                    p1_weights = fallback_p1
+                else:
+                    print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only.")
+                    p1_weights = None
             else:
-                print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only.")
+                print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only (skipping baseline fallback).")
                 p1_weights = None
         runs_to_process.append((p1_weights, wf, backbone, parent_backbone_folder, run_name))
 

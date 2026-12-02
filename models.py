@@ -37,16 +37,22 @@ class ConcurrentSpatialChannelSE(nn.Module):
 class ModalityIsolatedPatchEmbed(nn.Module):
     """
     Isolates ImageNet-pretrained RGB patch projection from physical Depth+Thermal
-    projections using valid-pixel scale-invariant depth normalization, identity-centered
-    bounded thermal calibration, Dirac 1x1 alignment, and optional scSE gating.
+    projections. Performs in-graph float32 dual-scale physical calibration (coarse
+    global anchors + per-frame valid-pixel standardized local contrast) prior to
+    projection so narrow-span 16-bit LWIR thermal and metric depth signals retain
+    full resolution under bfloat16 training and INT8 edge quantization without
+    requiring offline preprocessing.
     """
-    def __init__(self, original_proj, enable_dirac: bool = True, enable_scse: bool = True):
+    def __init__(self, original_proj, enable_dirac: bool = True,
+                 enable_scse: bool = True, dual_scale_phys: bool = True):
         super().__init__()
         self.rgb_proj = original_proj
         self.enable_scse = enable_scse
+        self.dual_scale_phys = dual_scale_phys
 
+        dt_in_channels = 4 if self.dual_scale_phys else 2
         self.depth_therm_proj = nn.Conv2d(
-            in_channels=2,
+            in_channels=dt_in_channels,
             out_channels=original_proj.out_channels,
             kernel_size=original_proj.kernel_size,
             stride=original_proj.stride,
@@ -81,27 +87,73 @@ class ModalityIsolatedPatchEmbed(nn.Module):
                 reduction_ratio=16
             )
 
+    def _calibrate_physical_streams(self, x_depth: torch.Tensor, x_therm: torch.Tensor) -> torch.Tensor:
+        """
+        Executes valid-pixel calibration strictly in float32 using ONNX Opset 16
+        element-wise/reduction ops so narrow 16-bit LWIR bands (e.g., 0.26% full-scale
+        span) are DC-centered and expanded before entering bfloat16/INT8 convolutions.
+        """
+        amp_device = x_depth.device.type if x_depth.device.type in ('cuda', 'cpu') else 'cpu'
+        with torch.amp.autocast(device_type=amp_device, enabled=False):
+            d_f = x_depth.float()
+            t_f = x_therm.float()
+
+            # --- Depth Calibration ---
+            valid_d_mask = (d_f > 1e-6).to(torch.float32)
+            valid_d_count = valid_d_mask.sum(dim=(2, 3), keepdim=True)
+            d_denom = valid_d_count.clamp(min=1.0)
+            d_mean = (d_f * valid_d_mask).sum(dim=(2, 3), keepdim=True) / d_denom
+
+            d_norm = torch.where(
+                valid_d_count > 0.0,
+                (d_f / d_mean.clamp(min=1e-4)) * valid_d_mask,
+                torch.zeros_like(d_f)
+            )
+            d_coarse = ((d_norm * self.depth_scale.float()) + self.depth_bias.float()) * valid_d_mask
+
+            # --- Thermal Calibration ---
+            valid_t_mask = (t_f > 1e-6).to(torch.float32)
+            therm_gain = 2.0 * torch.sigmoid(self.therm_scale.float())
+            t_coarse = ((t_f * therm_gain) + self.therm_bias.float()) * valid_t_mask
+
+            if not self.dual_scale_phys:
+                return torch.cat([d_coarse, t_coarse], dim=1)
+
+            # Fine Depth: per-frame valid-pixel standardized relief clamped to [-4, 4]
+            d_diff = (d_f - d_mean) * valid_d_mask
+            d_var = (d_diff * d_diff).sum(dim=(2, 3), keepdim=True) / d_denom
+            d_std = torch.sqrt(d_var + 1e-12).clamp(min=1e-6)
+            d_fine = torch.where(
+                valid_d_count > 0.0,
+                (d_diff / d_std).clamp(min=-4.0, max=4.0) * valid_d_mask,
+                torch.zeros_like(d_f)
+            )
+
+            # Fine Thermal: per-frame valid-pixel standardized contrast clamped to [-4, 4]
+            # Uses 1e-12 variance stabilizer so narrow T16 spans (~3e-7 variance) remain unbiased.
+            valid_t_count = valid_t_mask.sum(dim=(2, 3), keepdim=True)
+            t_denom = valid_t_count.clamp(min=1.0)
+            t_mean = (t_f * valid_t_mask).sum(dim=(2, 3), keepdim=True) / t_denom
+            t_diff = (t_f - t_mean) * valid_t_mask
+            t_var = (t_diff * t_diff).sum(dim=(2, 3), keepdim=True) / t_denom
+            t_std = torch.sqrt(t_var + 1e-12).clamp(min=1e-6)
+            t_fine = torch.where(
+                valid_t_count > 0.0,
+                (t_diff / t_std).clamp(min=-4.0, max=4.0) * valid_t_mask,
+                torch.zeros_like(t_f)
+            )
+
+            return torch.cat([d_coarse, d_fine, t_coarse, t_fine], dim=1)
+
     def forward_split(self, x: torch.Tensor):
         """Returns (rgb_aligned, dt_aligned) prior to additive fusion for analysis & forward reuse."""
         x_rgb = x[:, :3, :, :]
         x_depth = x[:, 3:4, :, :]
         x_therm = x[:, 4:5, :, :]
 
-        valid_depth_mask = (x_depth > 1e-6).to(x_depth.dtype)
-        valid_count = valid_depth_mask.sum(dim=(2, 3), keepdim=True)
-        depth_mean = (x_depth * valid_depth_mask).sum(dim=(2, 3), keepdim=True) / valid_count.clamp(min=1.0)
-        x_depth_normalized = torch.where(
-            valid_count > 0,
-            (x_depth / depth_mean.clamp(min=1e-4)) * valid_depth_mask,
-            torch.zeros_like(x_depth)
-        )
-        x_depth_calibrated = ((x_depth_normalized * self.depth_scale) + self.depth_bias) * valid_depth_mask
+        x_dt_calibrated = self._calibrate_physical_streams(x_depth, x_therm)
+        x_dt_calibrated = x_dt_calibrated.to(dtype=self.depth_therm_proj.weight.dtype)
 
-        valid_therm_mask = (x_therm > 1e-6).to(x_therm.dtype)
-        therm_gain = 2.0 * torch.sigmoid(self.therm_scale)
-        x_therm_calibrated = ((x_therm * therm_gain) + self.therm_bias) * valid_therm_mask
-
-        x_dt_calibrated = torch.cat([x_depth_calibrated, x_therm_calibrated], dim=1)
         dt_features = self.depth_therm_proj(x_dt_calibrated)
         dt_aligned = self.dt_alignment(dt_features)
         rgb_aligned = self.rgb_proj(x_rgb)
@@ -243,7 +295,8 @@ def apply_lora_to_mit(model: nn.Module, r: int = 8, alpha: float = 16.0) -> None
 
 class MultimodalJEPA(nn.Module):
     def __init__(self, backbone_name: str = 'mit_b1', isolated_stem: bool = True,
-                 enable_dirac: bool = True, enable_scse: bool = True):
+                 enable_dirac: bool = True, enable_scse: bool = True,
+                 dual_scale_phys: bool = True):
         super().__init__()
         self.isolated_stem = isolated_stem
         self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights='imagenet')
@@ -253,7 +306,8 @@ class MultimodalJEPA(nn.Module):
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
                 original_proj,
                 enable_dirac=enable_dirac,
-                enable_scse=enable_scse
+                enable_scse=enable_scse,
+                dual_scale_phys=dual_scale_phys
             )
         else:
             self.context_encoder.patch_embed1.proj = NaiveEarlyFusionPatchEmbed(original_proj)
@@ -330,14 +384,15 @@ class SegFormerAllMLPDecoder(nn.Module):
 
 
 class TMLPN_Downstream_v1(nn.Module):
-    def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1', isolated_stem: bool = True):
+    def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1',
+                 isolated_stem: bool = True, dual_scale_phys: bool = True):
         super().__init__()
         self.isolated_stem = isolated_stem
         self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
-                original_proj, enable_dirac=False, enable_scse=False
+                original_proj, enable_dirac=False, enable_scse=False, dual_scale_phys=dual_scale_phys
             )
         else:
             self.context_encoder.patch_embed1.proj = NaiveEarlyFusionPatchEmbed(original_proj)
@@ -358,14 +413,15 @@ class TMLPN_Downstream_v1(nn.Module):
 
 class TMLPN_Downstream_v2(nn.Module):
     def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1', isolated_stem: bool = True,
-                 use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0):
+                 use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0,
+                 dual_scale_phys: bool = True):
         super().__init__()
         self.isolated_stem = isolated_stem
         self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
-                original_proj, enable_dirac=False, enable_scse=False
+                original_proj, enable_dirac=False, enable_scse=False, dual_scale_phys=dual_scale_phys
             )
         else:
             self.context_encoder.patch_embed1.proj = NaiveEarlyFusionPatchEmbed(original_proj)
@@ -390,7 +446,8 @@ class TMLPN_Downstream_v2(nn.Module):
 class TMLPN_Downstream_v3(nn.Module):
     def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1', isolated_stem: bool = True,
                  enable_dirac: bool = True, enable_scse: bool = True,
-                 use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0):
+                 use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0,
+                 dual_scale_phys: bool = True):
         super().__init__()
         self.isolated_stem = isolated_stem
         self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
@@ -398,7 +455,8 @@ class TMLPN_Downstream_v3(nn.Module):
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
-                original_proj, enable_dirac=enable_dirac, enable_scse=enable_scse
+                original_proj, enable_dirac=enable_dirac, enable_scse=enable_scse,
+                dual_scale_phys=dual_scale_phys
             )
         else:
             self.context_encoder.patch_embed1.proj = NaiveEarlyFusionPatchEmbed(original_proj)
@@ -429,8 +487,8 @@ def instantiate_model_from_checkpoint(ModelClass, num_classes: int, backbone: st
                                       strict: bool = True,
                                       encoder_only: bool = False) -> nn.Module:
     """
-    Reconstructs the exact structural configuration (isolated stem, scSE, LoRA rank/alpha)
-    from a serialized state_dict.
+    Reconstructs the exact structural configuration (isolated stem, dual-scale physical
+    calibration, scSE, LoRA rank/alpha) from a serialized state_dict.
     - When `encoder_only=True` (Phase 1 weights), enforces `strict=True` on `context_encoder`
       only (via nn.Module.load_state_dict to bypass SMP's override) while leaving `decode_head`
       randomly initialized.
@@ -439,6 +497,12 @@ def instantiate_model_from_checkpoint(ModelClass, num_classes: int, backbone: st
     is_isolated = any('rgb_proj' in k for k in state_dict.keys())
     has_scse = any('scse_gate' in k for k in state_dict.keys())
     has_lora = any('lora_A' in k for k in state_dict.keys())
+
+    has_dual_scale_phys = True
+    for k, v in state_dict.items():
+        if k.endswith('depth_therm_proj.weight') and v.ndim == 4:
+            has_dual_scale_phys = (int(v.shape[1]) == 4)
+            break
 
     lora_r = 8
     lora_alpha = None
@@ -457,6 +521,7 @@ def instantiate_model_from_checkpoint(ModelClass, num_classes: int, backbone: st
         "num_classes": num_classes,
         "backbone_name": backbone,
         "isolated_stem": is_isolated,
+        "dual_scale_phys": has_dual_scale_phys,
     }
     if ModelClass.__name__ == "TMLPN_Downstream_v3":
         model_kwargs.update({

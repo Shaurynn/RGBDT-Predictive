@@ -225,6 +225,27 @@ def reuse_phase1_foundation_if_compatible(model_name: str, dataset_name: str, ba
     return False
 
 
+def clear_skipped_ablations_for_backbone(model_name: str, dataset_name: str, backbone: str) -> None:
+    """Removes stale skip records for the active backbone before running Part 2/Part 3."""
+    skip_path = os.path.join("results", model_name, dataset_name, "skipped_ablations.json")
+    if not os.path.exists(skip_path):
+        return
+    try:
+        with open(skip_path, "r") as f:
+            payload = json.load(f)
+    except json.JSONDecodeError:
+        payload = {}
+
+    filtered = {
+        k: v for k, v in payload.items()
+        if isinstance(v, dict) and v.get("backbone") != backbone
+    }
+    tmp_path = f"{skip_path}.tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(filtered, f, indent=4)
+    os.replace(tmp_path, skip_path)
+
+
 def record_skipped_ablation(model_name: str, dataset_name: str, trial_base_name: str,
                             backbone: str, reason: str) -> None:
     """Persists skipped ablation metadata so analyse_results.py documents and excludes it from BH-FDR."""
@@ -327,7 +348,7 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
     with open(config_path, 'r') as f:
         base_config = yaml.safe_load(f)
 
-    teacher_bb = base_config.get('phase2_downstream', {}).get('teacher_backbone', 'mit_b4')
+    teacher_bb = base_config.get('phase2_downstream', {}).get('teacher_backbone', 'mit_b5')
 
     # Order teacher backbone first within each seed cycle so student KD runs have converged teacher weights
     ordered_backbones = []
@@ -377,13 +398,20 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
         "Ablation_WithLoRA": {**control_optimal, "use_lora": True},
         "Ablation_NoLLRD": {**control_optimal, "llrd_decay": 1.0, "adaptive_llrd_decay": False},
         "Ablation_WithLoRA_NoLLRD": {**control_optimal, "use_lora": True, "llrd_decay": 1.0, "adaptive_llrd_decay": False},
+        # True end-to-end V1 baseline (disables all V2/V3 Phase 1 and Phase 2 additions)
         "Ablation_Vanilla_V1": {
             **control_optimal,
+            "mask_strategy": "multi_block",
+            "enable_covariance_penalty": False,
+            "enable_context_consistency": False,
+            "enable_dirac": False,
+            "enable_scse": False,
+            "enable_modality_dropout": False,
             "use_lora": False,
+            "dynamic_lora_rank": False,
             "llrd_decay": 1.0,
             "adaptive_llrd_decay": False,
             "enable_kd": False,
-            "enable_scse": False,
             "enable_boundary_loss": False
         },
         # Explicitly disable dynamic_lora_rank so target ranks are never halved on mit_b3/b4/b5
@@ -440,6 +468,7 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
         # Note: analyse_results.py automatically aliases Part 1 baseline_seed* on optimal_backbone
         # as Control_Optimal without duplicating checkpoint folders on disk.
         optimal_backbone = identify_optimal_backbone(dataset_name, backbones, academic_seeds, model_name=model_name)
+        clear_skipped_ablations_for_backbone(model_name, dataset_name, optimal_backbone)
 
         # --- PART 2: ABLATION STUDIES ---
         print("\n" + "=" * 70)
@@ -497,6 +526,12 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
                 "Ablation_NoDynamicLoRA", "Ablation_NoAdaptiveLLRD"
             }:
                 reason = f"heuristic_inactive_on_{optimal_backbone} (only active for mit_b3/b4/b5)"
+                print(f"[>>] Skipping {trial_base_name}: {reason}.")
+                record_skipped_ablation(model_name, dataset_name, trial_base_name, optimal_backbone, reason)
+                continue
+
+            if optimal_backbone in {'mit_b3', 'mit_b4', 'mit_b5'} and trial_base_name == "LoRA_Rank_4":
+                reason = f"identical_to_Ablation_WithLoRA_on_{optimal_backbone} (dynamic_lora_rank halves r=8 -> r=4)"
                 print(f"[>>] Skipping {trial_base_name}: {reason}.")
                 record_skipped_ablation(model_name, dataset_name, trial_base_name, optimal_backbone, reason)
                 continue

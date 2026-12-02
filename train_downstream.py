@@ -406,11 +406,20 @@ def build_cosine_scheduler(optimizer, max_epochs: int, min_lr_ratio: float = 0.0
 
 
 def resolve_teacher_checkpoint(args, cfg, model_name: str, dataset_name: str, active_seed: int):
+    """
+    Resolves the converged teacher checkpoint path for Feature-Level KD.
+    Fails loudly if an explicit path is supplied but missing on disk.
+    """
     explicit_path = getattr(args, 'teacher_weights', None) or cfg.get('teacher_weights', None)
-    if explicit_path and os.path.exists(explicit_path):
+    if explicit_path:
+        if not os.path.exists(explicit_path):
+            raise FileNotFoundError(
+                f"[-] CRITICAL: Explicit teacher checkpoint not found at '{explicit_path}'. "
+                f"Verify `--teacher_weights` or `phase2_downstream.teacher_weights`."
+            )
         return explicit_path
 
-    teacher_bb = cfg.get('teacher_backbone', 'mit_b4')
+    teacher_bb = cfg.get('teacher_backbone', 'mit_b5')
     if cfg.get('backbone') == teacher_bb:
         return None
 
@@ -468,6 +477,8 @@ class ExperimentManager:
             "phase": phase,
             "is_resume": False,
             "inherit_weights": resume_from,
+            "phase1_weights_loaded": None,
+            "phase1_weights_path": None,
             "start_epoch": 0,
             "best_miou": -1.0,
             "best_train_loss": None,
@@ -487,22 +498,26 @@ class ExperimentManager:
 class SegmentationGradCAM:
     """
     True Grad-CAM hooked onto an intermediate decoder feature map (e.g., decode_head.linear_fuse[2])
-    using a tensor-level backward hook (immune to PyTorch BackwardHookFunction view+inplace errors).
+    using a gated tensor-level backward hook so training batches incur zero VRAM retention or hook overhead.
     """
     def __init__(self, model, target_layer):
         self.model = model
         self.target_layer = target_layer
         self.activations = None
         self.gradients = None
+        self._enabled = False
         self._fwd_handle = self.target_layer.register_forward_hook(self._save_activation)
 
     def _save_activation(self, module, inp, output):
-        self.activations = output
+        if not self._enabled:
+            return
         if output.requires_grad:
             output.register_hook(self._save_gradient)
+        self.activations = output.detach()
 
     def _save_gradient(self, grad):
-        self.gradients = grad
+        if self._enabled:
+            self.gradients = grad.detach()
 
     def remove_hooks(self):
         self._fwd_handle.remove()
@@ -512,27 +527,30 @@ class SegmentationGradCAM:
         self.model.zero_grad(set_to_none=True)
         self.activations = None
         self.gradients = None
+        self._enabled = True
 
-        logits = self.model(input_tensor)
-        loss = logits[:, target_class, :, :].sum()
-        loss.backward()
+        try:
+            logits = self.model(input_tensor)
+            loss = logits[:, target_class, :, :].sum()
+            loss.backward()
 
-        if self.activations is None or self.gradients is None:
-            raise RuntimeError("[-] Grad-CAM failed to capture activations or gradients.")
+            if self.activations is None or self.gradients is None:
+                raise RuntimeError("[-] Grad-CAM failed to capture activations or gradients.")
 
-        pooled_gradients = torch.mean(self.gradients.detach(), dim=(0, 2, 3))
-        activations = self.activations.detach()
-        weights = pooled_gradients.view(1, -1, 1, 1)
-        heatmap = F.relu((activations * weights).sum(dim=1).squeeze(0))
+            pooled_gradients = torch.mean(self.gradients, dim=(0, 2, 3))
+            weights = pooled_gradients.view(1, -1, 1, 1)
+            heatmap = F.relu((self.activations * weights).sum(dim=1).squeeze(0))
 
-        max_val = heatmap.max()
-        if max_val > 0:
-            heatmap = heatmap / max_val
+            max_val = heatmap.max()
+            if max_val > 0:
+                heatmap = heatmap / max_val
 
-        self.model.zero_grad(set_to_none=True)
-        self.activations = None
-        self.gradients = None
-        return heatmap.cpu().numpy(), logits.detach()
+            return heatmap.cpu().numpy(), logits.detach()
+        finally:
+            self._enabled = False
+            self.model.zero_grad(set_to_none=True)
+            self.activations = None
+            self.gradients = None
 
 
 def get_dynamic_class_count(data_dir: str) -> int:
@@ -628,8 +646,22 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
         load_if_exists=True
     )
 
-    completed_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None]
-    best_study_miou = [max((t.value for t in completed_trials), default=-1.0)]
+    # Restore global checkpoint threshold across COMPLETE, PRUNED, and crashed RUNNING trials
+    # strictly when best_model.pt exists on disk so resumed trials never overwrite a better model
+    # or skip writing a missing checkpoint.
+    best_model_path = os.path.join(run_dir, "best_model.pt")
+    if os.path.exists(best_model_path):
+        candidate_scores = [-1.0]
+        for t in study.trials:
+            if t.value is not None and math.isfinite(float(t.value)):
+                candidate_scores.append(float(t.value))
+            for iv in t.intermediate_values.values():
+                if iv is not None and math.isfinite(float(iv)):
+                    candidate_scores.append(float(iv))
+        best_study_miou = [max(candidate_scores)]
+    else:
+        best_study_miou = [-1.0]
+
     use_bf16 = (device.type == 'cuda')
     hpo_epochs = int(cfg_hpo.get('epochs_per_trial', 30))
 
@@ -694,6 +726,8 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
                         optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
 
+                del pred_seg, s_feats, loss
+
             model.eval()
             val_iou = IoUMetric(num_classes, device)
             with torch.no_grad():
@@ -709,7 +743,7 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
                 best_trial_miou = score
             if score > best_study_miou[0]:
                 best_study_miou[0] = score
-                atomic_torch_save(model.state_dict(), os.path.join(run_dir, "best_model.pt"))
+                atomic_torch_save(model.state_dict(), best_model_path)
 
             trial.report(score, epoch)
             if trial.should_prune():
@@ -859,10 +893,10 @@ def main():
     )
 
     # Reconstruct Teacher strictly from its own checkpoint topology (never student ablation kwargs)
+    teacher_bb = cfg.get('teacher_backbone', 'mit_b5')
     teacher_model = None
     teacher_ckpt_path = resolve_teacher_checkpoint(args, cfg, model_name, dataset_name, active_seed) if enable_kd else None
     if enable_kd and teacher_ckpt_path and os.path.exists(teacher_ckpt_path):
-        teacher_bb = cfg.get('teacher_backbone', 'mit_b4')
         print(f"[*] Initializing Feature-Level KD Teacher ({teacher_bb}, w={kd_weight}) from: {teacher_ckpt_path}")
         t_state_dict = torch.load(teacher_ckpt_path, map_location=DEVICE, weights_only=True)
         teacher_model = models.instantiate_model_from_checkpoint(
@@ -876,6 +910,13 @@ def main():
         teacher_model.eval()
         for p in teacher_model.parameters():
             p.requires_grad = False
+    elif enable_kd and cfg.get('backbone') != teacher_bb:
+        print(
+            f"[!] WARNING: enable_kd=True for student '{cfg['backbone']}', but no teacher checkpoint "
+            f"was found for '{teacher_bb}'. Proceeding without Feature-Level KD."
+        )
+
+    kd_active = bool(enable_kd and teacher_model is not None)
 
     patience_cfg = cfg.get('early_stopping_patience', {'default': 20})
     if isinstance(patience_cfg, dict):
@@ -883,17 +924,26 @@ def main():
     else:
         early_stop_patience = int(patience_cfg)
 
-    # Gate Phase 1 encoder loading on checkpoint.pt absence so Epoch-1 crashes still inherit JEPA weights
+    # Gate Phase 1 encoder loading on checkpoint.pt absence so Epoch-1 crashes still inherit JEPA weights.
+    # Restrict baseline_seed* fallback strictly to baseline/Control_Optimal so Phase-1-divergent ablations
+    # can never silently inherit Control_Optimal's foundation weights.
     checkpoint_path = os.path.join(run_dir, "checkpoint.pt")
     if phase == "baseline" and not os.path.exists(checkpoint_path):
         pt_weights = os.path.join("weights", model.__class__.__name__, dataset_name, trial_name, f"jepa_context_encoder_{cfg['backbone']}.pt")
-        if not os.path.exists(pt_weights):
+        if not os.path.exists(pt_weights) and trial_name.startswith(("baseline", "Control_Optimal")):
             fallback_pt = os.path.join("weights", model.__class__.__name__, dataset_name, f"baseline_seed{active_seed}", f"jepa_context_encoder_{cfg['backbone']}.pt")
             if os.path.exists(fallback_pt):
                 pt_weights = fallback_pt
         if os.path.exists(pt_weights):
             print(f"[*] Injecting Phase 1 MM-JEPA Foundation Weights: {pt_weights}")
             load_phase1_encoder_weights(model.context_encoder, pt_weights, DEVICE)
+            state["phase1_weights_loaded"] = True
+            state["phase1_weights_path"] = pt_weights
+        else:
+            print(f"[!] WARNING: Phase 1 encoder weights not found at {pt_weights}. Training from random initialization!")
+            state["phase1_weights_loaded"] = False
+            state["phase1_weights_path"] = None
+        atomic_json_save(state, os.path.join(run_dir, "state.json"))
 
     if phase in ["baseline", "hpo", "hero"]:
         print(f"[*] Enforcing frozen foundation (with trainable Modality-Isolated Stem) for phase: {phase}")
@@ -921,7 +971,13 @@ def main():
             enable_kd=enable_kd,
             kd_weight=kd_weight
         )
-        atomic_json_save({"phase": phase, "best_mIoU": score, "val_mIoU_checkpoint": score}, os.path.join(run_dir, "results.json"))
+        atomic_json_save({
+            "phase": phase,
+            "best_mIoU": score,
+            "val_mIoU_checkpoint": score,
+            "kd_active": kd_active,
+            "teacher_checkpoint": teacher_ckpt_path if kd_active else None
+        }, os.path.join(run_dir, "results.json"))
         return
 
     MAX_EPOCHS = int(cfg['epochs'].get(phase, cfg['epochs']['default']))
@@ -944,9 +1000,13 @@ def main():
             if phase == "microtune":
                 lr = float(cfg['learning_rates'].get('microtune', 1e-5))
 
-        if state.get("inherit_weights") and os.path.exists(state["inherit_weights"]):
-            print(f"[*] Inheriting converged weights from previous phase: {state['inherit_weights']}")
-            model.load_state_dict(torch.load(state["inherit_weights"], map_location=DEVICE, weights_only=True), strict=True)
+        if not os.path.exists(checkpoint_path):
+            inherit_path = state.get("inherit_weights")
+            if inherit_path and os.path.exists(inherit_path):
+                print(f"[*] Inheriting converged weights from previous phase: {inherit_path}")
+                model.load_state_dict(torch.load(inherit_path, map_location=DEVICE, weights_only=True), strict=True)
+            else:
+                print(f"[!] WARNING: Inherited weights missing at '{inherit_path}' for phase '{phase}'. Proceeding from uninitialized weights!")
 
     if phase == "microtune":
         print("\n[*] Initializing Microtune Phase")
@@ -981,13 +1041,14 @@ def main():
         "dice_weight": dice_weight,
         "boundary_weight": boundary_weight,
         "kd_weight": kd_weight,
+        "kd_active": kd_active,
         "batch_size": cfg['batch_size'],
         "use_lora": use_lora,
         "lora_r": lora_r,
         "lora_alpha": lora_alpha,
         "llrd_decay": llrd_decay,
         "modality_dropout_prob": modality_dropout_prob,
-        "teacher_checkpoint": teacher_ckpt_path,
+        "teacher_checkpoint": teacher_ckpt_path if kd_active else None,
     }
     state["hyperparameters"] = active_hparams
 
@@ -999,7 +1060,7 @@ def main():
     print(f"🌐 [MONITOR FULL PIPELINE] tensorboard --logdir {os.path.dirname(os.path.dirname(run_dir))}")
     print("=" * 80 + "\n")
 
-    # Hook post-ReLU fused feature layer for genuine Grad-CAM (not raw linear_pred logits)
+    # Hook post-ReLU fused feature layer for genuine Grad-CAM (gated off during training)
     cam_extractor = SegmentationGradCAM(model, model.decode_head.linear_fuse[2])
 
     start_epoch = 0
@@ -1045,7 +1106,7 @@ def main():
                 loss_seg = criterion(pred_seg, seg_mask)
                 loss = loss_seg
 
-                if enable_kd and teacher_model is not None:
+                if kd_active:
                     with torch.no_grad():
                         _, t_feats = teacher_model(x_full, return_features=True)
                     loss_kd, valid_stages = feature_distillation_loss(s_feats, t_feats)
@@ -1072,6 +1133,7 @@ def main():
             step_loss_val = loss.item()
             train_loss_sum += step_loss_val
             train_seg_sum += loss_seg.item()
+            del pred_seg, s_feats, loss_seg, loss, scaled_loss
             loop.set_postfix(
                 loss=f"{step_loss_val:.4f}",
                 lr=f"{optimizer.param_groups[0]['lr']:.2e}"
@@ -1165,6 +1227,10 @@ def main():
     results_payload = {
         "phase": phase,
         "hyperparameters": active_hparams,
+        "phase1_weights_loaded": state.get("phase1_weights_loaded", None),
+        "phase1_weights_path": state.get("phase1_weights_path", None),
+        "kd_active": kd_active,
+        "teacher_checkpoint": teacher_ckpt_path if kd_active else None,
         "val_mIoU_checkpoint": state.get("best_miou", 0.0),
         "best_mIoU": state.get("best_miou", 0.0),
         "final_train_loss": best_train_loss,
