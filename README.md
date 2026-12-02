@@ -161,7 +161,7 @@ $$\mathcal{L}_{\text{Phase1}} = \mathcal{L}_{\text{Target}} + 0.5\,\mathcal{L}_{
 
 ---
 
-## 5. First-Principles Design Considerations
+## 5. Design Considerations
 
 ### 5.1 Resolving `bfloat16` & INT8 Quantization Collapse on Narrow-Span `T16` / `D16`
 
