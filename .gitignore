@@ -16,3 +16,5 @@ weights/
 config.*
 /dataset
 .pipeline_configs/
+*.log
+data/
