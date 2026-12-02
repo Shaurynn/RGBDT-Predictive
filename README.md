@@ -1,388 +1,433 @@
-# TriModal Perception Architectures for Structural Defect Detection: The MM-JEPA Paradigm
+# TMLPN v3: Multimodal RGB-D-T Semantic Segmentation via Joint-Embedding Predictive Pre-Training
 
-## Abstract
+**TMLPN v3** (`TMLPN_Downstream_v3` / `MultimodalJEPA`) is an end-to-end multimodal semantic segmentation framework for aligned **RGB**, **16-bit Metric Depth (`D16`)**, and **16-bit Long-Wave Infrared Thermal (`T16`)** imagery. The architecture combines a Joint-Embedding Predictive Architecture (JEPA) self-supervised pre-training stage with an in-graph `float32` dual-scale physical calibration stem, a hierarchical SegFormer Mix Vision Transformer (MiT) encoder (`mit_b1`–`mit_b5`), and a batch-size-invariant All-MLP segmentation decoder.
 
-Structural defect and organic anomaly detection in industrial environments requires the reliable integration of RGB, Depth, and Thermal (RGB-D-T) sensor modalities [17]. This repository documents the architecture, mathematical formulation, and MLOps engineering of a spatial perception engine designed for bounded edge hardware [16]. To avoid the quadratic memory cost of non-hierarchical cross-attention networks [4] and the high-frequency radiometric noise reconstruction of pixel-space autoencoders [1], we introduce the Tri-Modal Latent Predictive Network (`TMLPN_v3`) built upon a Multimodal Joint-Embedding Predictive Architecture (MM-JEPA) [2]. By decoupling self-supervised representation learning from downstream semantic segmentation [9] and enforcing strict mathematical and engineering boundaries—including leakage-gated stratified sequence-aware splits, data-plane RGB-only normalization, valid-pixel depth and identity-centered thermal calibration, Dirac-initialized alignment projections [7], Concurrent Spatial-Channel Squeeze & Excitation (scSE) gating [29], target-preserving Modality Dropout [31], encoder-level Variance-Invariance-Covariance Regularization (VICReg) [11], interior-eroded Sobel boundary supervision, and checkpoint-exact Feature-Level Knowledge Distillation [23]—the framework establishes a reproducible foundation model for real-time edge inference [17].
+The system is designed for real-time edge inference without offline sensor preprocessing. All dynamic-range conditioning for narrow-span 16-bit LWIR thermal and metric depth signals executes directly inside the exported ONNX Opset 16 graph.
 
 ---
 
-## Repository Layout & Quickstart
+## 1. Architecture Overview
 
-### Core Modules
+![TMLPN v3 Multimodal Segmentation Architecture](assets/diagram_v3.png)
 
-| File | Role |
-| :--- | :--- |
-| `config.yaml` | Clean master configuration defining dataset resolution, Phase 1 MM-JEPA hyperparameters (`warmup_epochs`, `min_lr`, `mask_ratio`), and Phase 2 downstream / HPO / ONNX settings (`onnx_opset: 16`). Never mutated in place by the orchestrator. |
-| `freeze_splits.py` | Adapts canonical `train_dataset.csv` and `eval_dataset.csv` manifests into locked 3-way splits (`train.csv`, `val.csv`, `test.csv`) with hard train/eval leakage enforcement, group-aware and rare-class-stratified 50/50 partitioning, and `split_audit.json` generation. |
-| `dataset_jepa.py` | Enforces data-plane RGB-only normalization, native $[0, 1]$ Depth/Thermal physical scaling with 8-bit/16-bit sanity warnings, split-interpolation planar augmentations, stride-32 aligned configurable-ratio random patch masking, target-preserving Modality Dropout, and manifest-hash-keyed atomic statistics caching. |
-| `models.py` | Implements `ModalityIsolatedPatchEmbed` (with `forward_split`), `ConcurrentSpatialChannelSE`, asymmetric `PositionalEncoding2D`, non-leaking `SpatialJEPAPredictor`, `MultimodalJEPA`, `SegFormerAllMLPDecoder`, `LoRALinear` (serializing `lora_alpha` as a buffer), `TMLPN_Downstream_v1`/`v2`/`v3`, and `instantiate_model_from_checkpoint` (supporting `encoder_only` strict loading). |
-| `pretrain_jepa.py` | Phase 1 self-supervised MM-JEPA pre-training with encoder-level VICReg (`z_context`), centered physical anchoring priors, linear warmup + cosine LR decay, gradient clipping, SMP-safe `weights_only=True` checkpoint resume, and completion-gated encoder export. |
-| `train_downstream.py` | Phase 2 5-stage state machine (`PHASE_SEQUENCE`: `baseline` $\rightarrow$ `hpo` $\rightarrow$ `hero` $\rightarrow$ `microtune` $\rightarrow$ `export`) with `load_phase1_encoder_weights` (SMP override bypass + LoRA `.original_layer` key remapping), strict `weights_only=True` checkpointing, exact teacher KD reconstruction, full-precision GDL/Focal/Sobel loss, tensor-hook `SegmentationGradCAM`, blind test HFlip TTA, and `opset_version=16` ONNX export. |
-| `ml_pipeline.py` | Multi-seed ($N=5$) MLOps orchestrator writing immutable per-trial YAMLs (`.pipeline_configs/`), `KNOWN_ABLATION_KEYS` validation, child-process determinism environment injection, teacher-first scheduling, validation-only optimal backbone selection, strict Phase 1 artifact reuse, degenerate-ablation skipping (`skipped_ablations.json`), and durable error logging (`pipeline_errors.log`). |
-| `analyse_results.py` | Unified statistical and latent evaluation suite reporting unbiased sample standard deviation (`ddof=1`), seed-aligned paired $t$-tests with 95% confidence intervals and Benjamini-Hochberg FDR [32] (excluding skipped trials), significance-annotated bar plots, strict `weights_only=True` checkpoint loading, honest `N/A` panels for Naive Fusion, and full-test uniform UMAP/t-SNE projections. *(Replaces the deprecated `visualize_latents.py`.)* |
-| `validate_pipeline.py` | 9-check zero-dataset pre-flight validation suite verifying stem dropout stability, 2D PE asymmetry, predictor non-leakage, encoder VICReg gradients, Phase 1 $\rightarrow$ Phase 2 LoRA key remapping & rank/alpha reload, downstream V1/V2/V3 & LLRD parity, cross-ablation teacher KD, Grad-CAM hooks, provider-matched ONNX runtime parity, and orchestrator/analysis invariants. |
-| `config_utils.py` | YAML configuration loader and CLI override dispatcher. |
+TMLPN v3 enforces a strict boundary between the **Data Plane** (raw 5-channel sensor ingestion) and the **Model Compute Graph** (in-graph physical calibration, tokenization, cross-modal fusion, hierarchical encoding, and multi-scale decoding):
 
-### End-to-End Execution Workflow
+1. **Raw Multimodal Ingestion (`[B, 5, H, W]`):** Ingests Z-score normalized 3-channel RGB alongside linear `[0, 1]` scaled single-channel `D16` depth and `T16` thermal frames with zero offline multi-channel conversion.
+2. **In-Graph `float32` Dual-Scale Physical Calibration:** Expands raw `D16` and `T16` into 4 calibrated physical channels (`d_coarse`, `d_fine`, `t_coarse`, `t_fine`) under explicit `float32` execution before any low-precision convolution.
+3. **Modality-Isolated Tokenization & Fusion:** Projects RGB through an ImageNet-pretrained patch embedding and calibrated Depth+Thermal through a parallel 4-channel convolutional stem followed by a Dirac-initialized $1 \times 1$ alignment projection, additive fusion, and Concurrent Spatial and Channel Squeeze & Excitation (`scSE`).
+4. **Hierarchical Transformer Backbone (`mit_b1`–`mit_b5`):** Extracts four multi-scale feature pyramids (`C = [64, 128, 320, 512]` at strides `[4, 8, 16, 32]`) with optional precision-safe Low-Rank Adaptation (`LoRALinear`) on attention query and key-value projections.
+5. **SegFormer All-MLP Decoder:** Aggregates all four feature stages at stride 4 (`H/4 x W/4`) via `GroupNorm(1, 256)` fusion and predicts full-resolution class logits (`[B, NumClasses, H, W]`).
+
+---
+
+## 2. Component-by-Component Specification
+
+### 2.1 Data-Plane Input Contract (`dataset_jepa.py`)
+
+All dataset loaders (`JEPAPretrainDataset`, `DownstreamSegmentationDataset`, and `TTA_DownstreamSegmentationDataset`) output a uniform 5-channel tensor `[5, H, W]` (default `480 x 640`, strictly constrained to multiples of `32` to align with MiT Stage-4 tokens):
+
+| Channel Index | Modality | Disk Ingestion | Resize / Rotation Interpolation | Scaling & Normalization |
+| :---: | :--- | :--- | :--- | :--- |
+| **`0:3`** | RGB | 8-bit `IMREAD_COLOR` (BGR $\to$ RGB) | `INTER_LINEAR` / `BILINEAR` | Dataset Z-score standardization from cached `train.csv` statistics |
+| **`3`** | Depth (`D16`) | Native 16-bit `IMREAD_ANYDEPTH` | `INTER_NEAREST` / `NEAREST` (zero-fill) | Linear division by `depth_max_mm` (from `metadata.json`, default `10000.0`) |
+| **`4`** | LWIR Thermal (`T16`) | Native 16-bit `IMREAD_ANYDEPTH` | `INTER_NEAREST` / `NEAREST` (zero-fill) | Linear division by `thermal_max_raw` (from `metadata.json`, default `65535.0`) |
+
+* **Domain-Isolated Normalization:** Z-score normalization applies strictly to RGB channels `0:3`. Depth and Thermal remain in their linear `[0, 1]` physical domain so `0.0` unambiguously represents invalid pixels, rotation borders, or dropped sensor streams without mean-shift distortion.
+* **Domain-Isolated Augmentations:** Training applies synchronized horizontal flipping (`p = 0.5`) and planar rotation ($\theta \in [-15^\circ, +15^\circ]$, `p = 0.5`, with `fill = 255` ignore index on ground-truth masks). Vertical flipping is disabled to preserve gravity priors. Photometric jitter (brightness, contrast, saturation, hue) alters only RGB channels `0:3`.
+* **Modality Dropout:** Independent `15%` channel-zeroing (`modality_dropout_prob = 0.15`; Neverova et al., 2015) drops Depth or Thermal during training so the network remains robust under single-sensor occlusion or failure. In Phase 1, dropout applies exclusively to the online context input (`x_visible`) while keeping the EMA target input (`x_full`) clean.
+
+---
+
+### 2.2 In-Graph `float32` Dual-Scale Physical Calibration (`models.py`)
+
+Inside `ModalityIsolatedPatchEmbed._calibrate_physical_streams`, raw Depth (`x_depth`) and Thermal (`x_therm`) slices execute inside an explicit `torch.amp.autocast(enabled=False)` `float32` block prior to entering `depth_therm_proj`. Valid pixels are identified strictly via $M_D = \mathbb{I}(x_{\text{depth}} > 10^{-6})$ and $M_T = \mathbb{I}(x_{\text{therm}} > 10^{-6})$ so zero-filled borders and dropped modalities never corrupt frame statistics.
+
+For each frame, the module computes four orthogonal physical representations (`[B, 4, H, W]`):
+
+1. **Coarse Standoff-Normalized Depth (`d_coarse`):** Divides valid depth pixels by the per-frame valid mean $\mu_D$ to remove global camera standoff distance, then applies learnable affine calibration ($\gamma_{\text{depth}}$ initialized to `1.0`, $\beta_{\text{depth}}$ initialized to `0.0`):
+   $$d_{\text{coarse}} = \left(\frac{x_{\text{depth}}}{\max(\mu_D, 10^{-4})} \cdot \gamma_{\text{depth}} + \beta_{\text{depth}}\right) \odot M_D$$
+
+2. **Fine Standardized Depth Relief (`d_fine`):** Standardizes valid depth deviations around $\mu_D$ and clamps extreme far-background outliers to $[-4.0, 4.0]$ to preserve sub-5 mm local surface geometry:
+   $$d_{\text{fine}} = \text{clip}\!\left(\frac{(x_{\text{depth}} - \mu_D) \odot M_D}{\max\!\left(\sqrt{\sigma_D^2 + 10^{-12}},\; 10^{-6}\right)},\; -4.0,\; 4.0\right) \odot M_D$$
+
+3. **Coarse Radiometric Thermal Anchor (`t_coarse`):** Preserves absolute scene-temperature regime via an identity-centered bounded sigmoid gain $2\sigma(\gamma_{\text{therm}}) \in (0, 2)$ ($\gamma_{\text{therm}}$ initialized to `0.0` so initial gain equals `1.0`) plus $\beta_{\text{therm}}$:
+   $$t_{\text{coarse}} = \left(x_{\text{therm}} \cdot 2\sigma(\gamma_{\text{therm}}) + \beta_{\text{therm}}\right) \odot M_T$$
+
+4. **Fine Standardized Thermal Contrast (`t_fine`):** Removes the ambient DC thermal pedestal and expands narrow 16-bit LWIR temperature gradients to unit variance before clamping hot outliers to $[-4.0, 4.0]$:
+   $$t_{\text{fine}} = \text{clip}\!\left(\frac{(x_{\text{therm}} - \mu_T) \odot M_T}{\max\!\left(\sqrt{\sigma_T^2 + 10^{-12}},\; 10^{-6}\right)},\; -4.0,\; 4.0\right) \odot M_T$$
+
+The `1e-12` variance stabilizer is strictly smaller than narrow-span `T16` variance ($\sigma_T^2 \approx 3.1 \times 10^{-7}$ on MM5) so thermal contrast remains unbiased, while the `1e-6` denominator floor prevents division by zero on uniform constant-temperature or 100% dropped frames.
+
+---
+
+### 2.3 Modality-Isolated Stem, Dirac Alignment & `scSE` Gating (`models.py`)
+
+`ModalityIsolatedPatchEmbed` replaces `patch_embed1.proj` of the Mix Vision Transformer encoder to preserve ImageNet-pretrained photometric filters while integrating physical geometry and thermal contrast:
+
+* **RGB Stream (`rgb_proj`):** Retains the pretrained `Conv2d(3, 64, kernel_size=7, stride=4, padding=3)` weights without altering input channel topology, producing `rgb_aligned` (`[B, 64, H/4, W/4]`).
+* **Physical Stream (`depth_therm_proj` $\to$ `dt_alignment`):** Projects `[d_coarse, d_fine, t_coarse, t_fine]` (`[B, 4, H, W]`) through a Kaiming-initialized `Conv2d(4, 64, kernel_size=7, stride=4, padding=3)` (He et al., 2015), followed by a bias-free $1 \times 1$ `Conv2d(64, 64)` initialized with a Dirac delta identity kernel (`nn.init.dirac_`; Zagoruyko & Komodakis, 2017) to align physical token distributions to the RGB feature manifold (`dt_aligned`).
+* **Additive Fusion & `scSE` Gating:** Combines streams element-wise (`fused = rgb_aligned + dt_aligned`) and applies Concurrent Spatial and Channel Squeeze & Excitation (`ConcurrentSpatialChannelSE`, reduction ratio `16`; Roy et al., 2018):
+  $$F_{\text{out}} = \left(F_{\text{fused}} \odot \sigma(\text{MLP}(\text{GAP}(F_{\text{fused}})))\right) + \left(F_{\text{fused}} \odot \sigma(\text{Conv}_{1\times 1}(F_{\text{fused}}))\right)$$
+  The channel branch (`cSE`) dynamically reweights modality-specific feature channels globally, while the spatial branch (`sSE`) suppresses noisy or missing sensor regions per pixel (for example, low-light RGB shadows or specular depth dropouts).
+* **Dedicated Manifold Introspection (`forward_split`):** Exposes `(rgb_aligned, dt_aligned)` before additive fusion so `analyse_results.py` can project RGB and Depth+Thermal stem manifolds directly onto shared UMAP/t-SNE spaces.
+
+---
+
+### 2.4 Hierarchical SegFormer Backbone & Precision-Safe LoRA (`models.py`)
+
+The fused `[B, 64, H/4, W/4]` stem tokens enter a 4-stage Mix Vision Transformer (`mit_b1` through `mit_b5`; Xie et al., 2021) backed by `segmentation_models_pytorch`, generating hierarchical feature maps at four spatial resolutions (for `480 x 640` inputs):
+
+| Stage | Spatial Resolution | Stride | Channel Width (`mit_b1`–`mit_b5`) | Role |
+| :---: | :---: | :---: | :---: | :--- |
+| **Stage 1 (`c1`)** | `120 x 160` | 4 | `64` | High-resolution edges and fine surface boundaries |
+| **Stage 2 (`c2`)** | `60 x 80` | 8 | `128` | Local part geometry and thermal-depth junctions |
+| **Stage 3 (`c3`)** | `30 x 40` | 16 | `320` | Mid-level object structure and multi-modal context |
+| **Stage 4 (`c4`)** | `15 x 20` | 32 | `512` | Global semantic context and Phase 1 JEPA latent target grid |
+
+* **Optional Low-Rank Adaptation (`LoRALinear`):** When enabled (`use_lora: true`), `apply_lora_to_mit` wraps every attention query (`.q`) and key-value (`.kv`) linear projection with right-multiplied low-rank matrices $A \in \mathbb{R}^{d_{\text{in}} \times r}$ (Kaiming-uniform initialized) and $B \in \mathbb{R}^{r \times d_{\text{out}}}$ (zero initialized), computing $W_0 x + (x A B) \cdot (\alpha / r)$ (Hu et al., 2022).
+* **Mixed-Precision & Serialization Integrity:** `LoRALinear` casts the adapter output and scaling factor to `base_out.dtype` so `bfloat16` autocast never silently upcasts attention outputs to `float32`, and registers `lora_alpha` as a persistent buffer so `instantiate_model_from_checkpoint` reconstructs exact rank and alpha values strictly from saved weights.
+* **Dynamic Capacity Scaling:** When `dynamic_lora_rank: true` is active on high-capacity backbones (`mit_b3`, `mit_b4`, `mit_b5`), adapter rank and alpha automatically halve (`r: 8 -> 4`, `alpha: 16 -> 8`) to mitigate overfitting on compact multimodal datasets.
+
+---
+
+### 2.5 Batch-Size-Invariant All-MLP Decoder (`models.py`)
+
+`SegFormerAllMLPDecoder` (Xie et al., 2021) aggregates multi-scale encoder representations into dense semantic predictions:
+
+1. Four independent $1 \times 1$ convolutions project `c1`–`c4` (`[64, 128, 320, 512]`) to a shared embedding width (`embedding_dim = 256`).
+2. Stages `c2`, `c3`, and `c4` bilinearly upsample (`align_corners=False`) to `c1`'s stride-4 resolution (`120 x 160`) and concatenate into `[B, 1024, H/4, W/4]`.
+3. `linear_fuse` compresses the 1024-channel stack via `Conv2d(1024, 256, k=1, bias=False) -> GroupNorm(1, 256) -> ReLU(inplace=False) -> Dropout2d(0.1)`. Using `GroupNorm(1, 256)` (equivalent to per-sample LayerNorm across $C \times H \times W$; Wu & He, 2018) eliminates small-batch `BatchNorm2d` statistics drift under `batch_size = 6` and gradient accumulation, while out-of-place `ReLU` provides a clean intermediate feature hook for gated Grad-CAM.
+4. `linear_pred` (`Conv2d(256, NumClasses, k=1)`) projects to class logits, followed by bilinear upsampling to the full input resolution `[B, NumClasses, H, W]`.
+
+---
+
+## 3. Phase 1: Self-Supervised MM-JEPA Pre-Training (`pretrain_jepa.py`)
+
+Phase 1 adapts the ImageNet-initialized RGB backbone and randomly initialized physical stem to aligned RGB-D-T scenes without segmentation labels. Following the Joint-Embedding Predictive Architecture paradigm (Assran et al., 2023), `MultimodalJEPA` predicts missing scene representations strictly in Stage-4 latent space rather than reconstructing raw pixels.
+
+### 3.1 Context Masking, EMA Target & Non-Leaking Predictor
+
+* **Stride-32 Spatial Masking:** `JEPAPretrainDataset` samples non-overlapping $32 \times 32$ pixel patches (`mask_ratio = 0.60`, matching MiT Stage-4 stride 32) so every masked pixel patch maps 1-to-1 to a binary token in `latent_mask` (`[B, 1, 15, 20]`). On masked regions, RGB receives a learnable `encoder_mask_token` (`[1, 3, 1, 1]`), while Depth and Thermal remain `0.0` (treated as masked/invalid by $M_D$ and $M_T$).
+* **Asymmetric Online / EMA Encoders:** The online `context_encoder` processes `x_visible` (masked + 15% Modality Dropout). The frozen `target_encoder` stays in `.eval()` mode, receives the clean unmasked `x_full`, and updates every optimizer step via an Exponential Moving Average (EMA) with a cosine momentum schedule from $\tau_{\text{base}} = 0.996$ to $1.0$ (Grill et al., 2020):
+  $$\tau(t) = 1 - (1 - \tau_{\text{base}}) \cdot \frac{\cos(\pi t / T) + 1}{2}$$
+  Both parameters and floating-point buffers follow EMA updates; non-floating-point buffers synchronize directly.
+* **Non-Leaking `SpatialJEPAPredictor`:** Replaces masked spatial tokens in `z_context` with a learnable `mask_token` via `z_context * (1 - latent_mask) + mask_token * latent_mask` before adding asymmetric 2D sinusoidal positional encodings (`PositionalEncoding2D`, which allocates disjoint channel halves to X and Y coordinates). A residual depthwise-separable convolutional bottleneck (`3x3 DW -> BN -> GELU -> 3x3 DW -> BN -> GELU -> 1x1 (512 -> 1024) -> BN -> GELU -> 1x1 (1024 -> 512)`) outputs `z_pred`.
+
+### 3.2 Pre-Training Objective & Schedule
+
+All latent losses execute in `float32` outside `bfloat16` autocast for numerical stability:
+
+$$\mathcal{L}_{\text{Phase1}} = \mathcal{L}_{\text{Target}} + 0.5\,\mathcal{L}_{\text{Ctx}} + 0.1\,\left(\mathcal{L}_{\text{Var}} + 0.05\,\mathcal{L}_{\text{Cov}}\right) + \mathcal{L}_{\text{Phys}}$$
+
+1. **Hyperspherical Target Prediction (`Target`) & Context Consistency (`Ctx`):** Both `z_pred` and detached `z_target` are $L_2$-normalized along the channel dimension (`dim=1`) and evaluated using **channel-summed** squared Euclidean distance ($\|\hat{z}_{\text{pred}} - \hat{z}_{\text{target}}\|_2^2 = 2 - 2\cos\theta \in [0, 4]$; Grill et al., 2020), averaged separately over masked tokens (`Target`) and unmasked tokens (`Ctx`).
+2. **Encoder-Level Spatial VICReg (`Var`, `Cov`):** Computed directly on unnormalized online representations `z_context` flattened across batch and spatial tokens ($N = B \times H_4 \times W_4 = 2400$ tokens per batch at `batch_size = 8`; Bardes et al., 2022):
+   $$\mathcal{L}_{\text{Var}} = \frac{1}{C} \sum_{c=1}^{C} \max\!\left(0,\; 1 - \sqrt{\text{Var}(z_c) + 10^{-4}}\right), \qquad \mathcal{L}_{\text{Cov}} = \frac{1}{C} \sum_{i \neq j} \text{Cov}(z_i, z_j)^2$$
+   Applying VICReg directly to `z_context` injects anti-collapse gradients into the encoder trunk rather than allowing the predictor to absorb them.
+3. **Physical Calibration Prior (`Phys`):** Anchors the four learnable stem scalars around exact physical identity (`depth_scale = 1.0`, `depth_bias = 0.0`, `therm_scale = 0.0`, `therm_bias = 0.0`):
+   $$\mathcal{L}_{\text{Phys}} = 0.01 \left[ (\gamma_{\text{depth}} - 1)^2 + \beta_{\text{depth}}^2 + \gamma_{\text{therm}}^2 + \beta_{\text{therm}}^2 \right]$$
+4. **Optimization (`config.yaml`):** `AdamW` (`lr = 1e-4`, `min_lr = 1e-6`, `weight_decay = 0.04`; Loshchilov & Hutter, 2019), `batch_size = 8` (`drop_last = True`), `300` epochs, 15-epoch linear warmup followed by cosine decay, gradient clipping at `max_norm = 1.0`. The standalone foundation encoder (`jepa_context_encoder_{backbone}.pt`) exports atomically strictly after Epoch 300 completes.
+
+---
+
+## 4. Phase 2: Supervised Downstream Lifecycle (`train_downstream.py`)
+
+`ExperimentManager` orchestrates a crash-resumable, five-stage finite state machine per `(backbone, trial, seed)`:
+
+| Stage | Trainable Parameters | Objective & Schedule | Purpose |
+| :--- | :--- | :--- | :--- |
+| **1. `baseline`** | Decoder + `patch_embed1.proj` (MiT trunk frozen) | Up to `200` epochs, `lr = 1e-4`, patience `30` | Warm-start the All-MLP decoder atop the Phase 1 MM-JEPA encoder |
+| **2. `hpo`** | Decoder + `patch_embed1.proj` (MiT trunk frozen) | Optuna TPE + Hyperband (`30` trials $\times$ `30` epochs, SQLite-backed) | Optimize `lr`, `weight_decay`, `gamma`, `dice_weight`, and `boundary_weight` on `val.csv` |
+| **3. `hero`** | Decoder + `patch_embed1.proj` (MiT trunk frozen) | Up to `300` epochs, HPO-optimal params, patience `40` | Converge frozen-backbone decoder under optimal loss/LR hyperparameters |
+| **4. `microtune`** | Full network with LLRD (or LoRA + Decoder + Stem if `use_lora=True`) | Up to `300` epochs, `lr = 1e-5`, multiplicative cosine decay, patience `35` | End-to-end joint adaptation followed by one-shot Blind Test TTA evaluation |
+| **5. `export`** | Frozen `best_model.pt` | ONNX Opset 16 trace (`1 x 5 x H x W`, dynamic batch axis) | Produce deployment graph (`TMLPN_Downstream_v3.onnx`) for edge compilers |
+
+### 4.1 Phase 1 $\to$ Phase 2 Transfer & Composite Segmentation Loss
+
+* **Safe Foundation Transfer (`load_phase1_encoder_weights`):** Injects `jepa_context_encoder_{backbone}.pt` via `nn.Module.load_state_dict` (bypassing SMP's wrapper signature), automatically remapping unwrapped `.q.*`/`.kv.*` keys into `.original_layer.*` whenever LoRA is enabled. Fallback to `baseline_seed{seed}` weights is strictly restricted to `baseline` and `Control_Optimal` trials so Phase-1-divergent ablations never inherit mismatched foundation weights.
+* **Deterministic Full-Split Class Statistics (`compute_dataset_statistics`):** Scans the unaugmented `train.csv` split once and caches Median Frequency Balancing weights ($\alpha_c = \text{median}(f) / f_c$; Eigen & Fergus, 2015) and median-normalized Global Volume Anchored Generalized Dice weights ($w_c \propto 1 / f_c^2$, clamped to $[10^{-6}, 10^{6}]$; Sudre et al., 2017), keyed by resolution, class count, and `train.csv` SHA-256 hash.
+* **Composite Objective (`AlphaBalancedFocalGDLLoss`):** Combines three pixel-masked terms (clamping logits to $[-20, 20]$ and excluding `ignore_index = 255` and out-of-range labels):
+  $$\mathcal{L}_{\text{Seg}} = \mathcal{L}_{\text{Focal}}(\alpha, \gamma) + \lambda_{\text{dice}}\,\mathcal{L}_{\text{GDL}}(w) + \lambda_{\text{bnd}}\,\mathcal{L}_{\text{Sobel}}$$
+  * **Alpha-Balanced Focal Loss** (Lin et al., 2017) averaged strictly over valid pixels.
+  * **Global Volume Anchored GDL** (Sudre et al., 2017) preventing rare-class gradient explosion on small micro-batches.
+  * **Eroded-Interior Sobel Boundary Loss** applying grouped $3 \times 3$ Sobel filters to class probabilities and one-hot targets while eroding invalid masks by 1 pixel (`1 - max_pool2d(invalid, 3, 1, 1) > 0.5`) so rotation/ignore borders never generate spurious edge gradients.
+
+### 4.2 Feature-Level Knowledge Distillation, LLRD & Blind Test Evaluation
+
+* **Hierarchical Feature-Level KD (`feature_distillation_loss`):** `ml_pipeline.py` trains the teacher backbone (`mit_b5`) first within each seed cycle. Smaller student backbones (`mit_b1`–`mit_b4`) reconstruct the converged teacher strictly from its checkpoint topology (`instantiate_model_from_checkpoint`), freeze it in `.eval()` mode, and align all four matched MiT stages (`[64, 128, 320, 512]`) using scale-invariant channel-summed cosine MSE ($\lambda_{\text{kd}} = 0.25$; Romero et al., 2015).
+* **Layer-Wise Learning Rate Decay & Multiplicative Cosine Schedule:** During `microtune`, `build_llrd_optimizer` retains `base_lr` (`1e-5`) on `decode_head`, `patch_embed1.proj`, and `lora_` parameters while decaying earlier transformer stages exponentially by `decay_rate` (`0.85`, or `0.75` under `adaptive_llrd_decay` for `mit_b3`/`b4`/`b5`; Clark et al., 2020): `block4` ($\times d^1$), `block3` ($\times d^2$), `block2` ($\times d^3$), `block1` ($\times d^4$). `build_cosine_scheduler` uses a multiplicative `LambdaLR` annealing to `min_lr_ratio = 0.01` (Loshchilov & Hutter, 2017) so exact inter-layer LLRD ratios stay invariant across all 300 epochs.
+* **Gradient Accumulation & Guarded Stepping:** Trains with `batch_size = 6` and `gradient_accumulation_steps = 4` (effective batch size `24`), clipping gradients at `max_norm = 1.0`, verifying `torch.isfinite(p.grad).all()` before each optimizer step, and explicitly releasing per-batch output tensors to preserve VRAM headroom on `mit_b5`.
+* **Gated Zero-Retention Explainability (`SegmentationGradCAM`):** Hooks `decode_head.linear_fuse[2]` (post-ReLU fused decoder features; Selvaraju et al., 2017) behind a gated `self._enabled` flag that remains `False` throughout training and toggles `True` strictly inside `generate_cam()` (`try/finally` with immediate `.detach()`), logging validation overlays to TensorBoard every 5 epochs with zero training VRAM overhead.
+* **Blind Test-Set Isolation & TTA:** Early stopping, Optuna HPO, and automated optimal-backbone selection use `val.csv` (`val_mIoU_checkpoint`) exclusively. `test.csv` is evaluated strictly once after `microtune` finishes by loading `best_model.pt` and averaging Base and Horizontally-Flipped probability logits (Test-Time Augmentation).
+
+---
+
+## 5. First-Principles Design Considerations
+
+### 5.1 Resolving `bfloat16` & INT8 Quantization Collapse on Narrow-Span `T16` / `D16`
+
+Brenner et al. (2026) showed that raw single-channel depth and thermal encodings underperform multi-resolution encodings on MM5 (`70.66% -> 76.33%` depth mIoU; `72.67% -> 79.08%` thermal mIoU). Direct dynamic-range profiling of MM5's raw 16-bit `D16` and `T16` splits reveals the underlying numerical bottleneck:
+
+* **Measured MM5 `T16` Distribution:** `p1 = 18241`, `p50 = 18358`, `p99 = 18411`, `max = 21663` (`p1`–`p99` spans `170` counts, or `0.0026` of `[0, 65535]`, with standard deviation $\sigma_T \approx 5.6 \times 10^{-4}$).
+* **Collapse Without In-Graph Dual-Scaling:** Linear scaling by `65535.0` places `98%` of thermal pixels in `[0.27834, 0.28093]`. Under `bfloat16` (7 mantissa bits, $\text{ULP} = 2^{-9} = 0.001953$ on $[0.25, 0.5)$; Kalamkar et al., 2019), the entire `170`-level thermal scene collapses into **2 discrete values**. Under symmetric INT8 quantization calibrated to `max = 0.33056` ($\Delta = 0.002603$; Jacob et al., 2018; Nagel et al., 2021), it collapses into **1–2 integer bins** with a Signal-to-Quantization-Noise Ratio (SQNR) of **`-2.6 dB`** (Gray & Neuhoff, 1998).
+* **Recovery via In-Graph `float32` Dual-Scaling:** Executing valid-pixel DC pedestal removal (`t_f - t_mean`), unit-variance expansion (`t_diff / sqrt(t_var + 1e-12)`), and `[-4.0, 4.0]` outlier clamping inside an explicit `float32` subgraph ($\text{ULP} = 2^{-25} \approx 2.98 \times 10^{-8}$, $512\times$ finer than one 16-bit count) preserves all `170` `T16` counts under `bfloat16` and expands active thermal scenes to **`~148` symmetric INT8 bins (`+40.8 dB` SQNR, a `+43.4 dB` gain)** while improving `D16` symmetric INT8 step resolution from `~34.4 mm` to **`~5.9 mm`**. Pairing `d_coarse`/`t_coarse` with `d_fine`/`t_fine` retains global standoff and absolute temperature regimes without requiring offline CPU preprocessing.
+
+### 5.2 Eliminating Self-Supervised Latent Scale Distortion & Collapse
+
+* **Why Channel-Summed Cosine MSE:** Naive `F.mse_loss` on $L_2$-normalized 512-channel Stage-4 vectors divides by $C = 512$, shrinking prediction gradients by $512\times$ relative to VICReg and physical priors. Summing across channels yields exact squared geodesic chord length $2 - 2\cos\theta \in [0, 4]$ independent of backbone width (`mit_b1`–`mit_b5`).
+* **Why Encoder-Level Spatial VICReg:** Regularizing `z_pred` allows the predictor head to inflate output variance while `context_encoder` still collapses. Computing spatial VICReg across $2400$ unnormalized `z_context` tokens per batch directly enforces full-rank encoder representations even at small batch sizes (`batch_size = 8`).
+
+### 5.3 Structural Boundaries, Reproducibility & Statistical Rigor
+
+* **Control Plane vs. Data Plane Isolation:** `ml_pipeline.py` never mutates `config.yaml` in place; it writes isolated per-trial YAML files under `.pipeline_configs/` and injects process-level determinism (`PYTHONHASHSEED`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`) and UTF-8 I/O (`PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8:replace`) prior to spawning child Python interpreters. All checkpoints and JSON summaries write atomically via `.tmp` + `os.replace()`.
+* **Multi-Seed Validation & Unconfounded Ablations:** All primary backbones and ablations execute across $N = 5$ fixed seeds (`[42, 1024, 2048, 4096, 8192]`; Bouthillier et al., 2021). `analyse_results.py` evaluates ablations against `Control_Optimal` (or dedicated unconfounded reference controls such as `Ablation_NoDynamicLoRA` vs. `Ablation_WithLoRA`) using paired two-sided t-tests, 95% confidence intervals, unbiased sample standard deviation (`ddof=1`), and Benjamini-Hochberg FDR correction ($\alpha = 0.05$; Benjamini & Hochberg, 1995), while explicitly skipping degenerate trials (e.g., self-distillation when optimal backbone equals `teacher_backbone`) so they never dilute corrected p-values.
+
+---
+
+## 6. Repository Structure
+
+```text
+.
+├── config.yaml                  # Master training, HPO, KD, and ONNX export configuration
+├── config_utils.py              # YAML loader and CLI runtime override parser
+├── dataset_jepa.py              # 5-channel RGB-D-T loaders, stats cache, and TTA wrapper
+├── freeze_splits.py             # Canonical split adapter with rarest-mask stratification & audit
+├── models.py                    # ModalityIsolatedPatchEmbed, MultimodalJEPA, TMLPN_Downstream_v3
+├── pretrain_jepa.py             # Phase 1 self-supervised MM-JEPA + encoder VICReg trainer
+├── train_downstream.py          # Phase 2 5-stage downstream engine (Baseline -> Export)
+├── ml_pipeline.py               # Multi-seed (N=5) orchestrator, Phase 1 reuse, UTF-8 I/O & alerts
+├── analyse_results.py           # Paired-t + BH-FDR evaluator and Stage-2 UMAP/t-SNE renderer
+├── validate_pipeline.py         # 9-check pre-flight architectural, T16 bf16, and ONNX validator
+├── diagram_v3.png               # TMLPN v3 forward-pass architecture diagram
+├── dataset/
+│   └── MM5/                     # Raw canonical benchmark data (RGB, D16 Depth, T16 Thermal, Masks)
+├── data/
+│   └── splits/MM5/              # Frozen train/val/test CSVs, classes.txt, stats & weight caches
+├── weights/
+│   └── TMLPN_Downstream_v3/     # Phase 1 checkpoints and converged context encoder exports
+├── results/
+│   └── TMLPN_Downstream_v3/     # Phase 2 run artifacts, TensorBoard logs, ONNX graphs & plots
+└── .pipeline_configs/           # Immutable per-trial YAML snapshots generated by ml_pipeline.py
+```
+
+---
+
+## 7. Environment & Dataset Preparation
+
+### 7.1 Environment Setup
+
+Dependencies are managed with `uv`. Install the project environment and optional ONNX parity verification packages:
 
 ```bash
-# 1. Install dev runtime for ONNX numerical parity checks (first-time setup)
-uv add --dev onnxruntime
+uv sync
+# Optional: verify exported ONNX Opset 16 graph structure and numerical parity
+uv add --dev onnx onnxruntime
+```
 
-# 2. Freeze and audit stratified 3-way canonical splits
-#    (Add --group_regex "^(.+)_\d+$" if filenames encode sequential capture prefixes)
-uv run freeze_splits.py --dataset MM5 --stratify_by_mask
+For automated crash notifications from `ml_pipeline.py`, define SMTP credentials in a local `.env` file (excluded from version control):
 
-# 3. Run the 9-check pre-flight validation suite before committing GPU compute
+```env
+SMTP_SERVER=smtp.gmail.com
+SMTP_PORT=587
+SMTP_SENDER=sender@example.com
+SMTP_PASSWORD=app_specific_password
+ALERT_RECIPIENT=recipient@example.com
+```
+
+### 7.2 Canonical Dataset Directory Layout
+
+Map raw 8-bit RGB, single-channel 16-bit Depth (`D16`), single-channel 16-bit Thermal (`T16`), and single-channel integer segmentation masks (`0..C-1`, `255` = ignore) under `dataset/<DATASET_NAME>/`:
+
+```text
+dataset/MM5/
+├── RGB/                   # 8-bit 3-channel RGB PNG/JPG frames
+├── Depth/                 # Raw single-channel 16-bit depth PNGs (D16)
+├── Thermal/               # Raw single-channel 16-bit LWIR thermal PNGs (T16)
+├── Class_Annotations/     # Single-channel grayscale class masks
+├── train_dataset.csv      # Official canonical training split
+├── eval_dataset.csv       # Official canonical evaluation split
+├── classes.txt            # One class name per line (0-indexed)
+└── metadata.json          # Sensor normalization constants (depth_max_mm, thermal_max_raw)
+```
+
+> **Data-Contract Constraint:** Do not place pre-encoded 3-channel RGB-mapped depth or thermal images (such as `T24` or colorized depth maps) into `Depth/` or `Thermal/`. `BaseRGBDTDataset` reads physical modalities with `cv2.IMREAD_ANYDEPTH`, which expects raw single-channel 16-bit sensor frames (`D16`/`T16`).
+
+---
+
+## 8. End-to-End Execution Workflow
+
+### 8.1 Freeze Stratified Train / Val / Test Splits
+
+Convert the canonical `train_dataset.csv` and `eval_dataset.csv` into locked, leakage-checked 3-way manifests (`train.csv`, `val.csv`, `test.csv`, `classes.txt`, and `split_audit.json`) stratified by the rarest foreground class in each ground-truth mask (Kohavi, 1995; Sechidis et al., 2011):
+
+```bash
+uv run freeze_splits.py --dataset MM5 --stratify_by_mask --seed 42
+```
+
+* For sequential captures containing scene or trajectory IDs, pass `--group_col <column_name>` or `--group_regex "<pattern>"` to enforce group-disjoint `StratifiedGroupKFold(n_splits=2)` partitioning between `val.csv` and `test.csv`.
+* Verify `"leakage_detected": false` in `data/splits/MM5/split_audit.json` before launching training.
+
+### 8.2 Run Pre-Flight Architecture & Parity Validation
+
+Execute all 9 automated checks before starting GPU runs:
+
+```bash
 uv run validate_pipeline.py --device cuda --opset 16
+```
 
-# 4. Launch the multi-seed (N=5) training and ablation orchestration matrix
-uv run ml_pipeline.py --dataset MM5 --model TMLPN_Downstream_v3
+The suite validates:
+1. Dual-scale `float32` calibration, MM5 narrow-span `T16` survival under `bfloat16` autocast, outlier clamping (`[-4, 4]`), zero-variance gradient stability, and 100% Depth+Thermal dropout.
+2. Asymmetric 2D positional encoding, stride-32 mask pooling, predictor non-leakage, and non-multiple-of-32 resolution rejection.
+3. Phase 1 MM-JEPA forward/backward flow, encoder-level VICReg gradients, strict resume reload, and EMA target synchronization.
+4. Phase 1 $\to$ Phase 2 weight transfer, LoRA key remapping (`.q`/`.kv` $\to$ `.original_layer.*`), `bfloat16` output dtype preservation, and checkpoint topology reconstruction.
+5. `TMLPN_Downstream_v3` forward/backward stability, all-ignore mask handling, LLRD parameter grouping, and multiplicative cosine ratio invariance.
+6. Cross-ablation Teacher KD checkpoint reconstruction and $O(1)$ cosine-MSE scale across all 4 MiT stages.
+7. Gated zero-retention `SegmentationGradCAM` hooks during training and clean heatmap generation during evaluation.
+8. ONNX Opset 16 export, `onnx.checker.check_model`, and PyTorch vs. ONNXRuntime numerical parity (`max_abs_diff < 1e-4`) on dynamic batches (`B = 2`) including narrow-span `D16`/`T16` frames.
+9. Orchestrator ablation-key validation, strict Phase 1 equivalence checking, naive-fusion manifold guards, and t-SNE/UMAP parameter bounds.
 
-# 5. Aggregate metrics, paired-t BH-FDR statistics, and full-test UMAP/t-SNE manifolds
+### 8.3 Launch the $N=5$ Multi-Seed Matrix
+
+`ml_pipeline.py` runs three automated stages across seeds `[42, 1024, 2048, 4096, 8192]` (Bouthillier et al., 2021):
+* **Part 1 (Primary Baselines):** Trains `mit_b5` (teacher) first per seed, followed by `mit_b1`–`mit_b4` (students with Feature-Level KD).
+* **Validation-Only Backbone Selection:** Selects the highest-performing backbone strictly via mean `val_mIoU_checkpoint` on `val.csv`, preserving blind `test.csv` isolation.
+* **Parts 2 & 3 (Ablation & Component Isolation Matrices):** Evaluates each architectural component on the optimal backbone, reusing compatible Phase 1 encoders when an ablation modifies only Phase 2 parameters and recording degenerate trials (such as self-distillation when `optimal_backbone == teacher_backbone`) in `skipped_ablations.json`.
+
+**Windows PowerShell (UTF-8 logging enabled automatically by `ml_pipeline.py`):**
+
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+uv run ml_pipeline.py `
+  --dataset MM5 `
+  --model TMLPN_Downstream_v3 `
+  --config config.yaml `
+  --backbones mit_b1 mit_b2 mit_b3 mit_b4 mit_b5 `
+  *>&1 | Tee-Object -FilePath pipeline_mm5_n5.log -Append
+```
+
+**Linux / macOS (`tmux` recommended for multi-day runs):**
+
+```bash
+uv run ml_pipeline.py \
+  --dataset MM5 \
+  --model TMLPN_Downstream_v3 \
+  --config config.yaml \
+  --backbones mit_b1 mit_b2 mit_b3 mit_b4 mit_b5 \
+  2>&1 | tee -a pipeline_mm5_n5.log
+```
+
+* **Crash Recovery:** Re-run the exact same command after any interruption. Completed Phase 1 exports, mid-epoch `checkpoint.pt` files, Optuna SQLite trials (`hpo_sweep.db`), and completed Phase 2 `results.json` runs resume idempotently. Fatal tracebacks are persisted to `pipeline_errors.log`.
+* **Live Monitoring:**
+  ```bash
+  # TensorBoard (losses, validation mIoU, learning rate, Grad-CAM overlays)
+  uv run tensorboard --logdir results/TMLPN_Downstream_v3/MM5
+
+  # Optuna HPO Dashboard (point to an active HPO phase SQLite DB)
+  optuna-dashboard sqlite:///results/TMLPN_Downstream_v3/MM5/<backbone_trial>/<timestamp>_Hpo/hpo_sweep.db
+  ```
+
+### 8.4 Statistical Evaluation & Latent Manifold Analysis
+
+Once training finishes, compute multi-seed summaries (`ddof=1`), paired two-sided t-tests with 95% confidence intervals, Benjamini-Hochberg FDR significance (Benjamini & Hochberg, 1995), progression plots, and full-test uniform UMAP/t-SNE latent visualizations:
+
+```bash
+# Fast statistical summary and metric plots only
+uv run analyse_results.py --model TMLPN_Downstream_v3 --dataset MM5 --skip_latents
+
+# Full evaluation including Stage-2 Microtune UMAP/t-SNE manifold comparisons
 uv run analyse_results.py --model TMLPN_Downstream_v3 --dataset MM5
 ```
 
-> **Repository Hygiene Note:** Ensure `.env` (SMTP alert credentials) and `.pipeline_configs/` (ephemeral per-trial YAMLs) are listed in `.gitignore` prior to committing.
+Generated artifacts under `results/TMLPN_Downstream_v3/MM5/`:
+* `analysis.json`: Complete primary baseline and ablation statistics with FDR-corrected p-values and skipped-trial metadata.
+* `analysis_plots/phase_progression_trajectory.png`: Ordered `Baseline -> Hero -> Microtune` validation mIoU trajectory (`Mean ± SD`).
+* `analysis_plots/ablation_statistics.png`: Blind test TTA mIoU bar chart with unbiased error bars and BH-FDR significance annotations (`*`, `**`, `***`, and `†` for custom unconfounded controls).
+* `analysis_plots/manifold_progression_*.png`: Side-by-side Phase 1 vs. Phase 2 modality alignment (`RGB` vs. `Depth+Thermal`) and Stage-4 semantic class separation manifolds.
 
 ---
 
-## 1. Introduction
+## 9. Edge Deployment & Mixed-Precision Contract
 
-Integrating multimodal sensors improves the detection of surface and subsurface structural defects and organic anomalies [17]. While architecture development and statistical benchmarking in this repository are conducted on the 5-channel MM5 benchmark dataset [17, 18], the validated model is engineered for deployment on our developing fused sensor array comprising a Nuwa HP60C RGB-D camera and a $640 \times 512$ Long-Wave Infrared (LWIR) Vanadium Oxide thermal sensor on bounded edge compute modules [16, 17].
+Each completed run exports a standalone ONNX Opset 16 deployment artifact to:
 
-Early iterations of multimodal self-supervised learning relied on generative pixel-space decoders [1]. Reconstructing raw pixel intensities forces the network to allocate capacity to high-frequency sensor noise and ambient thermal drift [1]. To prevent this, TMLPN transitions to latent-space prediction via a two-phase self-supervised and supervised pipeline [2, 9].
+```text
+results/TMLPN_Downstream_v3/<dataset>/<backbone_trial>/*_Export/deployment/TMLPN_Downstream_v3.onnx
+```
 
-### 1.1 Architectural Deviations: TMLPN vs. Multi-Trunk Multimodal Architectures
-
-Server-scale multimodal representation frameworks (such as multi-encoder contrastive models like ImageBind [3] or late-fusion multimodal JEPA variants) typically assign independent Vision Transformer trunks per modality with deep cross-attention joint embeddings. TMLPN deviates from late-fusion ViT trunks for three hardware-grounded reasons:
-
-1. **Memory-Bandwidth Constraints:** Maintaining multiple independent ViT trunks in VRAM exceeds the shared-memory and bandwidth limits of embedded edge devices [16].
-2. **Computational Complexity:** Standard non-hierarchical self-attention scales quadratically at $O(N^2)$ with respect to spatial resolution, preventing real-time inference on high-resolution industrial frames [4].
-3. **Hardware-Aware Early Fusion:** TMLPN uses a single hierarchical Mix Transformer (MiT) trunk preceded by a structurally isolated modality stem [9]. The hierarchical sequence reduction in MiT maintains efficient scaling [9], while Dirac-initialized $1 \times 1$ alignment projections and concurrent spatial-channel gating mitigate the representational interference associated with naive early fusion [5, 7, 29].
-
----
-
-## 2. Reproducibility, Data-Plane Isolation & Split Hygiene
-
-To ensure statistical reproducibility across benchmarks, the repository enforces strict separation between the data ingestion plane, the training control plane, and the evaluation engine [21]:
-
-* **Leakage-Gated Stratified & Sequence-Grouped 3-Way Splits (`freeze_splits.py`):** Exact training and evaluation subsets are mapped via static CSV manifests (`data/splits/<dataset>/`) [18]. Any filename overlap between `train_dataset.csv` and `eval_dataset.csv` triggers a hard `RuntimeError` (overrideable only via `--allow_canonical_overlap`), preventing silent train/test leakage. To eliminate validation leakage and rare-class or sequential-frame skew, the canonical evaluation pool is deterministically partitioned (`seed=42`) into a 50% validation split (`val.csv`, used strictly for Optuna pruning, early stopping, and automatic backbone selection) and a 50% blind test split (`test.csv`, evaluated exclusively once at final `microtune` convergence):
-  * Uses `StratifiedGroupKFold(n_splits=2)` whenever scene/sequence columns (`scene_id`, `sequence_id`, `capture_id`, `group_id`) or `--group_regex` capture prefixes are supplied, yielding complementary group-disjoint partitions with zero sequence overlap (and warning loudly if `--group_regex` fails to match filenames).
-  * Uses `StratifiedShuffleSplit(test_size=0.5)` with deterministic singleton alternation otherwise, automatically deriving each frame's rarest foreground defect class from `Class_Annotations` when CSV `class_label` metadata is absent or constant.
-  * Emits `split_audit.json` documenting per-stratum balance, group overlap, `train_eval_overlap_count`, and `leakage_detected`.
-* **Data-Plane vs. Control-Plane Normalization Boundary (`dataset_jepa.py`):** Z-score normalization (`TF.normalize`) is applied exclusively to the 3-channel photometric RGB tensor (`x_full[:3]`). Geometric Depth (`x_full[3:4]`) and radiometric Thermal (`x_full[4:5]`) tensors are maintained in their native $[0, 1]$ sensor-scaled domain, with input bit-depth guards warning if 8-bit PNGs are divided by 16-bit fallback scales and `.removesuffix('_rgb')` handling for filename resolution. Statistics are cached atomically under `dataset_stats_{H}x{W}_{manifest_hash}.pt` so resolution or split changes never load stale statistics.
-* **Subprocess Determinism, HPO Locking & Immutable Configs:** Before spawning child Python interpreters, `ml_pipeline.py` injects `PYTHONHASHSEED`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1` (`build_deterministic_env`). Training processes additionally set `cudnn.deterministic=True`, `cudnn.benchmark=False`, attach `seed_worker` and a seeded `torch.Generator` to all `DataLoader` workers, and lock `optuna.samplers.TPESampler(seed=active_seed)`. Rather than mutating `config.yaml` in place, `ml_pipeline.py` materializes isolated per-trial YAML files under `.pipeline_configs/` and validates every key against `KNOWN_ABLATION_KEYS`. Because multi-worker loading and GPU atomic reductions can still exhibit minor cross-hardware numeric drift, statistical rigor is anchored on $N=5$ independent locked seeds (`[42, 1024, 2048, 4096, 8192]`) [21].
-* **Hardened Checkpoint Serialization:** All checkpoint loads across `dataset_jepa.py`, `pretrain_jepa.py`, `train_downstream.py`, and `analyse_results.py` enforce `torch.load(..., weights_only=True)` alongside atomic `.tmp` $\rightarrow$ `os.replace` writes.
+* **Graph I/O Contract:**
+  * Input: `input_5channel` — `float32[batch_size, 5, H, W]` (Z-scored RGB in channels `0:3`, raw linear `[0, 1]` `D16` in channel `3`, raw linear `[0, 1]` `T16` in channel `4`).
+  * Output: `output_mask` — `float32[batch_size, NumClasses, H, W]` (unnormalized class logits; apply `argmax(dim=1)` for class IDs).
+* **Mandatory INT8 Compiler Boundary (TensorRT / RKNN):**
+  When compiling the ONNX graph to INT8 for edge accelerators (such as Jetson Orin Nano via TensorRT or Orange Pi 5 via RKNN), pin `input_5channel` and the lightweight calibration subgraph inside `ModalityIsolatedPatchEmbed._calibrate_physical_streams` (`Greater`, `ReduceSum`, `Div`, `Sub`, `Mul`, `Sqrt`, `Clip`, `Where`, `Sigmoid`, `Concat`) to **FP32**. Quantize all downstream convolutions, `scSE` blocks, MiT transformer stages, and the All-MLP decoder (`> 99.5%` of total compute) to **FP16 or INT8**. Quantizing `input_5channel` prior to DC pedestal subtraction destroys narrow-span `T16` thermal contrast before dual-scale expansion occurs.
 
 ---
 
-## 3. Phase 1: Self-Supervised MM-JEPA Pre-Training
+## 10. Acknowledgments & Dataset Attribution
 
-Phase 1 decouples geometric and radiometric feature extraction from human-annotated segmentation labels [2]. The Context Encoder learns multimodal structural representations through self-supervised latent prediction prior to downstream task adaptation [2].
+This work uses the **MM5 Multimodal Image Dataset** (RGB, 16-bit Depth `D16`, 16-bit LWIR Thermal `T16`, and pixel-level class annotations) for pre-training, downstream benchmarking, and ablation evaluation. The example input modalities and segmentation visualization shown in `diagram_v3.png` are derived from the MM5 dataset.
 
-### 3.1 Stem Modality Isolation, Valid-Pixel Calibration & scSE Gating
+We gratefully acknowledge **Martin Brenner, Napoleon H. Reyes, Teo Susnjak, and Andre L. C. Barczak** for capturing, calibrating, annotating, and releasing the MM5 dataset and accompanying utilities to the research community:
 
-Feeding a 5-channel RGB-D-T tensor directly into a 3-channel convolutional stem corrupts pre-trained visual priors due to cross-modal statistical divergence [5]. `ModalityIsolatedPatchEmbed` (`models.py`) isolates modality ingestion at the stem and exposes `forward_split(x)` as a single source of truth for both forward execution and latent manifold extraction:
+* **Dataset Repository (Figshare):** [https://doi.org/10.6084/m9.figshare.28722164](https://doi.org/10.6084/m9.figshare.28722164)
+* **Official Code & Documentation (GitHub):** [https://github.com/martinbrennernz/MM5-Dataset](https://github.com/martinbrennernz/MM5-Dataset)
+* **Journal Publication (*Information Fusion*):** [https://doi.org/10.1016/j.inffus.2025.103516](https://doi.org/10.1016/j.inffus.2025.103516)
 
-* **RGB Stream:** Retains unmodified 3-channel ImageNet pre-trained kernels (`rgb_proj`) to preserve spatial edge and texture priors [19].
-* **Valid-Pixel Scale-Invariant Depth Calibration:** Let $M_{D} = \mathbb{I}(x_{\text{depth}} > 10^{-6})$ denote the valid-pixel mask excluding invalid sensor zeros, rotation corner padding, masked regions, and dropped channels. Depth is normalized strictly over valid pixels prior to affine calibration:
+In accordance with the MM5 authors' usage guidelines, anyone using this repository with the MM5 dataset should cite both the dataset and the journal publication:
 
-$$\mu_{D} = \frac{\sum_{h,w} x_{\text{depth}} \odot M_{D}}{\max\left(1, \sum_{h,w} M_{D}\right)}, \quad x_{\text{depth\_cal}} = \left(\frac{x_{\text{depth}}}{\max(\mu_{D}, 10^{-4})} \cdot \gamma_{\text{depth}} + \beta_{\text{depth}}\right) \odot M_{D}$$
+```bibtex
+@misc{brenner2025mm5dataset,
+  author    = {Brenner, Martin and Reyes, Napoleon and Susnjak, Teo and Barczak, Andre},
+  title     = {{MM5: Multimodal Image Dataset}},
+  year      = {2025},
+  publisher = {figshare},
+  doi       = {10.6084/m9.figshare.28722164},
+  url       = {[https://doi.org/10.6084/m9.figshare.28722164](https://doi.org/10.6084/m9.figshare.28722164)}
+}
 
-This evaluates relative surface geometry rather than global standoff distance while remaining numerically immune to division-by-zero or sign-flip instability under 100% Modality Dropout.
-* **Identity-Centered Bounded Thermal Calibration:** Letting $M_{T} = \mathbb{I}(x_{\text{therm}} > 10^{-6})$, thermal inputs are scaled by a bounded gain centered at exact physical identity ($2\sigma(0) = 1.0$, range $(0, 2)$) with additive offset $\beta_{\text{therm}}$:
-
-$$x_{\text{therm\_cal}} = \left(x_{\text{therm}} \cdot 2\sigma(\gamma_{\text{therm}}) + \beta_{\text{therm}}\right) \odot M_{T}$$
-
-* **Kaiming Projection & Dirac $1 \times 1$ Alignment:** The calibrated 2-channel Depth+Thermal tensor passes through a Kaiming-initialized convolution (`depth_therm_proj`) [6] followed by a bias-free $1 \times 1$ convolution (`dt_alignment`) initialized with a Dirac delta identity distribution [7]:
-
-$$W_{i,j,k,l} = \begin{cases} 1 & \text{if } i = j \text{ and } k, l \text{ are the spatial center} \\ 0 & \text{otherwise} \end{cases}$$
-
-* **Dynamic Cross-Modal Gating (scSE):** Immediately following additive stem fusion, `ConcurrentSpatialChannelSE` (`models.py`) applies concurrent Channel Squeeze & Excitation (`cSE`, reduction ratio $r = 16$) [30] and Spatial Squeeze & Excitation (`sSE`, $1 \times 1$ spatial gating) [29]: $U_{\text{scSE}}(X) = U_{\text{cSE}}(X) + U_{\text{sSE}}(X)$.
-
-### 3.2 Rectified MM-JEPA Topology
-
-The Phase 1 architecture (`MultimodalJEPA` and `SpatialJEPAPredictor` in `models.py`) enforces five structural invariants:
-
-1. **RGB-Isolated Token Replacement Masking:** The learnable `encoder_mask_token` ($\mathbb{R}^{1 \times 3 \times 1 \times 1}$) is applied strictly to photometric RGB channels (`x_visible[:, :3]`). Masked Depth and Thermal coordinates remain at `0.0`, preserving the physical no-signal convention expected by $M_D$ and $M_T$ [1, 8].
-2. **Stride-32 Aligned Spatial Masking:** Random patch masking (`mask_strategy: random`) samples non-overlapping $32 \times 32$ pixel patches at a configurable `mask_ratio` (default $0.60$, `patch_size=32` in `dataset_jepa.py`), matching the MiT Stage-4 (`c4`) output stride so area-majority pooling (`F.adaptive_avg_pool2d >= 0.5`) yields an exact 1-to-1 binary latent mask with zero quadrant leakage. Contiguous `multi_block` masking (4 overlapping blocks of scale $[0.15, 0.20]$ and aspect ratio $[0.75, 1.5]$, yielding $\sim 40\%$–$55\%$ effective spatial coverage due to overlap) [2] is retained for ablations.
-3. **Asymmetric 2D Sinusoidal Positional Encoding (`PositionalEncoding2D`):** Allocates disjoint channel halves ($C / 2$ for $x$, $C / 2$ for $y$) concatenated along the channel dimension, eliminating transpose symmetry where $\text{PE}(x, y) = \text{PE}(y, x)$.
-4. **Non-Leaking Predictor Residual (`SpatialJEPAPredictor`):** Replaces masked spatial positions in `z_context` with `self.mask_token` to form `grid`, adds 2D positional encodings, and anchors the residual connection strictly on `grid` (`grid + self.predictor(grid_with_pos)`) rather than `z_context`, preventing direct shortcut leakage of masked encoder activations.
-5. **Floating-Point-Guarded EMA Target Encoder:** The Target Encoder processes clean `x_full` under `torch.no_grad()` and updates via a Cosine Annealing EMA schedule ($\tau \in [0.996, 1.0]$) [10], guarding buffer updates with `is_floating_point()` for backbone generality.
-
-### 3.3 Encoder-Level Fortified Pre-Training Objective & Target-Preserving Modality Dropout
-
-`pretrain_jepa.py` runs `bfloat16` mixed-precision forward passes with `float32` loss computation, linear LR warmup (`warmup_epochs: 15`), cosine LR decay (`min_lr: 1e-6`) [26], gradient clipping (`max_norm=1.0`), atomic checkpointing, full crash-safe resume (calling `nn.Module.load_state_dict(..., strict=True)` directly to bypass SMP's override), and completion-gated export of `jepa_context_encoder_{backbone}.pt`:
-
-$$\mathcal{L}_{\text{Phase1}} = \mathcal{L}_{\text{target}} + 0.5 \, \mathcal{L}_{\text{context}} + 0.1 \, \mathcal{L}_{\text{reg}} + \mathcal{L}_{\text{physics}}$$
-
-1. **Direction-Aligned Target Prediction ($\mathcal{L}_{\text{target}}$):** MSE between $L_2$-normalized online predictions (`z_pred_norm`) and detached target representations (`z_target_norm`) over masked latent tokens ($M = 1$) [2].
-2. **Context Consistency ($\mathcal{L}_{\text{context}}$):** MSE between `z_pred_norm` and `z_target_norm` over unmasked tokens ($M = 0$) to prevent visible context drift [2].
-3. **Encoder-Level Spatial VICReg ($\mathcal{L}_{\text{reg}}$):** Variance and off-diagonal covariance regularization [11] computed directly on the **unnormalized online encoder output (`z_context`)** in `float32`, preventing the predictor's final $1 \times 1$ head from gaming variance/covariance while `context_encoder` collapses. Under edge-constrained micro-batches ($B = 8$), pooling across spatial coordinates (`variance_type: spatial`, $N = B \cdot H \cdot W = 2400$ tokens at $480 \times 640$) provides a full-rank covariance estimate across $C = 512$ channels, whereas `batch` pooling has rank $\le B - 1 = 7$—explaining the structural advantage evaluated in `Ablation_BatchVariance`.
-4. **Centered Physical Anchoring Prior ($\mathcal{L}_{\text{physics}}$):** Regularizes stem calibration around the true physical identity mapping ($\gamma_{\text{depth}} \rightarrow 1.0$, $\gamma_{\text{therm}} \rightarrow 0.0$ so $2\sigma(0) = 1.0$, biases $\rightarrow 0.0$):
-
-$$\mathcal{L}_{\text{physics}} = 0.01 \left[ (\gamma_{\text{depth}} - 1)^2 + \beta_{\text{depth}}^2 + \gamma_{\text{therm}}^2 + \beta_{\text{therm}}^2 \right]$$
-
-5. **Target-Preserving Modality Dropout:** During Phase 1 training (`JEPAPretrainDataset`), independent 15% dropout of Depth or Thermal (`modality_dropout_prob: 0.15`) is applied strictly to `x_visible` while `x_full` remains intact for the EMA Target Encoder [2, 31]. Because Depth and Thermal reside in $[0, 1]$ physical space, zeroing dropped channels introduces zero Z-score mean-shift corruption.
+@article{BRENNER2026103516,
+  title   = {{MM5: Multimodal image capture and dataset generation for RGB, depth, thermal, UV, and NIR}},
+  author  = {Brenner, Martin and Reyes, Napoleon H. and Susnjak, Teo and Barczak, Andre L. C.},
+  journal = {Information Fusion},
+  volume  = {126},
+  pages   = {103516},
+  year    = {2026},
+  issn    = {1566-2535},
+  doi     = {10.1016/j.inffus.2025.103516}
+}
+```
 
 ---
 
-## 4. Phase 2: Supervised Semantic Segmentation & Optimization
-
-Phase 2 transfers the converged Phase 1 Context Encoder to downstream semantic segmentation across a 5-stage state machine (`PHASE_SEQUENCE`: `baseline` $\rightarrow$ `hpo` $\rightarrow$ `hero` $\rightarrow$ `microtune` $\rightarrow$ `export`) managed by `ExperimentManager` (`train_downstream.py`) [9].
-
-### 4.1 Multi-Scale All-MLP Decoder
-
-To satisfy bounded edge latency constraints without transposed convolutions [16], `SegFormerAllMLPDecoder` (`models.py`) projects hierarchical feature maps (`c1`–`c4`, strides $4$ to $32$) to 256 channels, bilinearly upsamples them to $1/4$ resolution, and fuses them with `nn.GroupNorm(1, 256)` (mathematically equivalent to 2D channel-wise LayerNorm across $C \times H \times W$ for small micro-batch stability) and out-of-place `nn.ReLU(inplace=False)` for clean Grad-CAM hooking [9].
-
-### 4.2 Composite Imbalance & Boundary Objective (`AlphaBalancedFocalGDLLoss`)
-
-Industrial defect segmentation suffers from extreme foreground-to-background class imbalance [17]. `compute_dataset_statistics` computes exact pixel frequencies once over the full deterministic (unaugmented, unshuffled) training split and caches them per dataset and resolution:
-
-1. **Valid-Pixel Alpha-Balanced Focal Loss:** Uses Median Frequency Balancing ($\alpha_c = \text{median}(f) / f_c$) with focusing parameter $\gamma$ [12], averaging strictly over valid (non-`ignore_index`) pixels so rotated corner padding never biases loss magnitude.
-2. **Full-Precision Global Volume Anchored GDL:** Computes class weights $w_c \propto 1 / f_c^2$ [13] normalized by their median across present classes and clamped to $[10^{-6}, 10^{6}]$ without 4-decimal rounding, preventing non-rare classes from underflowing to `0.0` and silently dropping out of Dice supervision.
-3. **Interior-Eroded Explicit Sobel Boundary Supervision:** Fixed $3 \times 3$ depthwise Sobel kernels ($G_x, G_y$) compute spatial edge magnitudes $E(X) = \sqrt{(G_x * X)^2 + (G_y * X)^2 + \epsilon}$ on softmax probabilities and one-hot ground truth. To prevent artificial step edges along rotated `ignore_index=255` borders, the invalid mask is dilated by 1 pixel via max-pooling so the $L_1$ boundary penalty is evaluated strictly on eroded interior valid pixels:
-
-$$\mathcal{L}_{\text{boundary}} = \frac{1}{|V_{\text{eroded}}|} \sum_{(h,w) \in V_{\text{eroded}}} \sum_{c=1}^{C} \left| E(P_{\text{soft}})_{c,h,w} - E(Y_{\text{onehot}})_{c,h,w} \right|$$
-
-### 4.3 Multimodal Augmentation & Split Interpolation
-
-In `dataset_jepa.py` [25]:
-* **RGB-Isolated Color Jitter:** Brightness, contrast, saturation, and hue perturbations apply exclusively to `x_full[:3]`, preserving physical Depth and Thermal values.
-* **Synchronized Horizontal Flipping (No Vertical Flips):** Preserves gravity-aligned structural and shadow priors.
-* **Planar Rotation ($\theta \in [-15^\circ, +15^\circ]$) with Split Interpolation:** `BILINEAR` for RGB, `NEAREST` for Depth and Thermal (avoiding depth-discontinuity smearing), and `NEAREST` with `fill=255.0` (`ignore_index`) for ground-truth segmentation masks.
-
-### 4.4 Downstream Optimization & MLOps Rectifications
-
-* **Phase 1 LoRA Key Remapping & Alpha Serialization:** `LoRALinear` (`models.py`) stores right-multiplied factors $A \in \mathbb{R}^{d_{\text{in}} \times r}$ and $B \in \mathbb{R}^{r \times d_{\text{out}}}$ (transposed relative to column-vector notation [22], mathematically identical via $x A B \cdot (\alpha / r)$) and registers `lora_alpha` as a buffer for exact checkpoint reload. `load_phase1_encoder_weights` (`train_downstream.py`) calls `nn.Module.load_state_dict` directly (bypassing SMP's `MixVisionTransformerEncoder.load_state_dict` override), automatically remaps unwrapped Phase 1 `.q`/`.kv` keys into `.q.original_layer`/`.kv.original_layer` when `use_lora=True`, and raises a hard `RuntimeError` if any non-LoRA key is missing or unexpected.
-* **Unfrozen Modality Stem, Gated Dynamic LoRA & Decoupled LLRD:** `patch_embed1.proj` (calibration priors, Dirac alignment, and `scSE`) remains trainable across all Phase 2 stages. `dynamic_lora_rank` is gated strictly on `use_lora=True` for high-capacity backbones (`mit_b3`, `mit_b4`, `mit_b5`), while `adaptive_llrd_decay` enforces steeper decay ($0.75$) on those backbones. During `microtune`, `build_llrd_optimizer` assigns undecayed `base_lr` to `decode_head`, `patch_embed1.proj`, and any `lora_` parameters while applying Layer-Wise Learning Rate Decay ($\text{lr} \times \text{decay\_rate}^i$) from `block4` down to `block1` [24].
-* **Checkpoint-Exact Teacher KD & HPO Parity:** When `enable_kd=True`, `teacher_model` is reconstructed directly from its own serialized checkpoint via `models.instantiate_model_from_checkpoint(..., strict=True)` so student structural ablations (`NaiveFusion`, `NoSCSE`) never corrupt teacher weights with random stems. `teacher_model` is passed into `run_hpo_phase` alongside `hero` and `microtune` for objective parity [23], and `feature_distillation_loss` combines KD loss only when matching spatial stages exist.
-* **Persistent HPO Propagation & V1/V2 Phase 1 Parity:** `find_hpo_best_params` resolves `*_Hpo/best_params.json` across both `hero` and `microtune`. For legacy `TMLPN_Downstream_v1`/`v2` runs, `ml_pipeline.py` automatically normalizes Phase 1 ablations to `enable_dirac=False, enable_scse=False` to maintain strict encoder key parity, and `is_phase1_equivalent` requires explicit presence of all Phase 1 keys before reusing weights.
-* **Validation-Only Selection & HFlip-Only Blind Test TTA:** `ml_pipeline.py` selects `optimal_backbone` strictly from `val_mIoU_checkpoint` (`val.csv`), sorting runs chronologically by modification time. Two-view horizontal-flip-only Test-Time Augmentation (`TTA_DownstreamSegmentationDataset`) [28] executes exclusively once at the end of `microtune` on `test.csv`. Training uses `bfloat16` autocast (with redundant `GradScaler` disabled), 4-step gradient accumulation (`max_norm=1.0`), and phase-specific early stopping [26, 27].
-
----
-
-## 5. Architectural Evolution: V1 & V2 Historical Benchmarks
-
-> **Methodological Note:** Historical V1 and V2 benchmarks below were recorded prior to the introduction of the leakage-gated stratified 3-way `train`/`val`/`test` split (`freeze_splits.py`) and the V3 pipeline rectifications. Direct apples-to-apples comparisons against rectified V3 require re-evaluating V1/V2 baselines on the locked 3-way manifests.
-
-### 5.1 V1 Pipeline Findings & The `microtune` Plateau
-
-In `TMLPN_Downstream_v1`, frozen-backbone `hero` training converged reliably, but uniform end-to-end unfreezing during `microtune` plateaued or degraded validation mIoU across `mit_b1`, `mit_b2`, and `mit_b5`. An $N=5$ V1 ablation study confirmed two foundational findings:
-1. **Modality Isolation Necessity:** Replacing `ModalityIsolatedPatchEmbed` with `NaiveEarlyFusionPatchEmbed` (`NaiveFusion`) collapsed performance to **$0.4476$ mIoU** ($p = 0.0001$), confirming that unified 5-channel convolutions destroy ImageNet RGB priors [5].
-2. **Logit-Level KD Inefficacy:** Output logit distillation (`NoKD`, $p = 0.7603$) yielded no significant benefit on dense pixel boundaries while increasing VRAM usage [14].
-
-> ![v1 Network Architecture Diagram](assets/v1_Network_Architecture_Diagram.png)
->
-> **Figure 1:** Legacy `TMLPN_v1` two-stage pipeline prior to LLRD, LoRA, and Feature-Level KD.
-
-| Method | Backbone | Parameters | Pre-Training | Hero mIoU (Base / HFlip TTA) | Microtune mIoU (Base / HFlip TTA) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **TMLPN_v1** | **MiT-b1** | 13.7M | **MM-JEPA** | $0.7311$ / $0.7262$ | $0.7301$ / $0.7265$ |
-| **TMLPN_v1** | **MiT-b2** | 24.2M | **MM-JEPA** | $0.7531$ / $0.7473$ | $0.7501$ / $0.7444$ |
-| **TMLPN_v1** | **MiT-b3** | 44.0M | **MM-JEPA** | $0.7923$ / $0.7851$ | $0.7946$ / $0.7866$ |
-| **TMLPN_v1** | **MiT-b4** | 60.8M | **MM-JEPA** | $0.7896$ / $0.7969$ | $0.7960$ / $0.8014$ |
-| **TMLPN_v1** | **MiT-b5** | 81.4M | **MM-JEPA** | $0.7829$ / $0.7870$ | $0.7827$ / $0.7865$ |
-
-> ![v1 Phase Progression](assets/v1_phase_progression_trajectory.png)
->
-> **Figure 2:** `TMLPN_v1` progression trajectory illustrating the unconstrained `microtune` plateau.
-
-> ![v1 Ablation Studies](assets/v1_ablation_statistics.png)
->
-> **Figure 3:** $N=5$ `TMLPN_v1` ablation statistics highlighting the `NaiveFusion` collapse.
-
-### 5.2 V2 Architecture: LoRA, LLRD & Feature-Level KD
-
-`TMLPN_Downstream_v2` introduced Low-Rank Adaptation (`LoRALinear`) [22], Layer-Wise Learning Rate Decay (`build_llrd_optimizer`) [24], and intermediate $L_2$-normalized Feature-Level Knowledge Distillation [23], eliminating the `microtune` plateau across `mit_b1`–`mit_b5`.
-
-> ![v2 Network Architecture Diagram](assets/v2_Network_Architecture_Diagram.png)
->
-> **Figure 4:** `TMLPN_v2` pipeline integrating LoRA, LLRD, and Feature-Level KD.
-
-| Method | Backbone | Pre-Training | Historical Mean mIoU | Train Loss | Val Loss |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **TMLPN_v2** | **MiT-b1 (Student)** | **MM-JEPA** | $0.8015$ | $0.0182$ | $0.2184$ |
-| **TMLPN_v2** | **MiT-b2** | **MM-JEPA** | $0.8694$ | $0.0068$ | $0.1372$ |
-| **TMLPN_v2** | **MiT-b3** | **MM-JEPA** | $0.8687$ | $0.0112$ | $0.1193$ |
-| **TMLPN_v2** | **MiT-b4** | **MM-JEPA** | $0.8461$ | $0.0231$ | $0.1177$ |
-| **TMLPN_v2** | **MiT-b5 (Teacher)** | **MM-JEPA** | $0.8557$ | $0.0117$ | $0.1516$ |
-
-> ![V2 Phase Progression](assets/v2_phase_progression_trajectory.png)
->
-> **Figure 5:** `TMLPN_v2` phase progression showing restored `microtune` stability.
-
-> ![v2 Ablation Studies](assets/v2_ablation_statistics.png)
->
-> **Figure 6:** `TMLPN_v2` $N=5$ ablation statistics.
-
-> ![V2 mit_b2 Microtune Manifolds](assets/v2_mit_b2_Microtune.png)
->
-> **Figure 7:** `TMLPN_v2` `mit_b2` latent manifold projections (t-SNE and UMAP).
-
----
-
-## 6. V3 Diagnostic Telemetry, Root-Cause Rectifications & Re-Execution Matrix
-
-> ![v3 Network Architecture Diagram](assets/v3_Network_Architecture_Diagram.png)
->
-> **Figure 8:** Master `TMLPN_v3` architecture diagram showing Modality-Isolated Patch Embedding, Dirac alignment, scSE gating, target-preserving Modality Dropout, fortified MM-JEPA pre-training, and Phase 2 supervised segmentation.
-
-### 6.1 Pre-Rectification Diagnostic Telemetry & Queued Re-Execution
-
-Initial $N=5$ diagnostic execution of `TMLPN_Downstream_v3` under `use_lora: True` and `mask_strategy: multi_block` confirmed monotonic phase improvement (`Baseline` $\rightarrow$ `Hero` $\rightarrow$ `Microtune`), but peaked at `mit_b2` ($0.7326 \pm 0.0137$ mIoU) and declined on `mit_b3`–`mit_b5`. Code auditing traced this degradation to three concrete root causes—now rectified across the repository:
-
-1. **Silent Phase 1 Weight Omission under LoRA:** Wrapping `.q`/`.kv` layers into `LoRALinear` renamed keys to `*.original_layer.*`, causing `strict=False` Phase 1 weight loading to leave attention projections randomly initialized and frozen (hurting larger backbones disproportionately). Fixed via `load_phase1_encoder_weights`, while `control_optimal` defaults to full backbone unfreezing under LLRD (`use_lora: False`) and cleanly isolates LoRA variants (`Ablation_WithLoRA`, `LoRA_Rank_4`/`16`/`32`, and `Ablation_NoDynamicLoRA` relative to `Ablation_WithLoRA`) in Part 3.
-2. **Mask-to-Latent Stride Misalignment & Predictor Shortcutting:** $16 \times 16$ random patches under nearest-neighbor stride-32 downsampling ignored 75% of masked quadrants, while `SpatialJEPAPredictor`'s `z_context` residual and predictor-level VICReg weakened pre-training. Fixed via `patch_size=32`, area-majority pooling, asymmetric 2D PE, `grid`-anchored residuals, and encoder-level VICReg on `z_context`.
-3. **Downstream Optimization & KD Defects:** Fixed HPO `best_params.json` propagation into `microtune`, full-precision median-anchored GDL weights (eliminating 4-decimal rounding underflow), strict checkpoint-based teacher reconstruction, and interior-eroded Sobel boundary supervision.
-
-Following these rectifications, the clean $N=5$ benchmark suite is queued for execution on the locked stratified 3-way MM5 split (`[PENDING]`):
-
-| Method | Backbone | Pre-Training | Diagnostic V3 mIoU (Pre-Rectification) | Rectified V3 mIoU (Blind Test HFlip TTA) | Val mIoU | Train Loss | Val Loss | Edge FPS |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| SFDFNet [15] | ResNet-50 | ImageNet | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-| **TMLPN_v3 (Ours)** | **MiT-b1 (Student)** | **MM-JEPA** | $0.6727 \pm 0.0201$ | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-| **TMLPN_v3 (Ours)** | **MiT-b2** | **MM-JEPA** | $0.7326 \pm 0.0137$ | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-| **TMLPN_v3 (Ours)** | **MiT-b3** | **MM-JEPA** | $0.7001 \pm 0.0320$ | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-| **TMLPN_v3 (Ours)** | **MiT-b4 (Teacher)** | **MM-JEPA** | $0.6630 \pm 0.0198$ | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-| **TMLPN_v3 (Ours)** | **MiT-b5** | **MM-JEPA** | $0.6840 \pm 0.0207$ | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** | **[PENDING]** |
-
-> ![V3 Phase Progression](assets/phase_progression_trajectory_2.jpg)
->
-> **Figure 9:** Pre-rectification `TMLPN_v3` diagnostic trajectory ($N=5$) showing stable monotonic phase improvement alongside the LoRA key-mismatch capacity suppression above `mit_b2`.
-
-> ![V3 Ablation Studies](assets/ablation_statistics_2.png)
->
-> **Figure 10:** Pre-rectification `TMLPN_v3` diagnostic ablation matrix ($N=5$, `mit_b2`) demonstrating $+9.5\%$ to $+10.1\%$ mIoU recovery upon disabling LoRA (`NoLoRA`: $0.8186$, `Vanilla_V1`: $0.8248$) and the collapse under `NaiveFusion` ($0.4955$).
-
-### 6.2 Statistical Rigor & Full-Test Latent Evaluation (`analyse_results.py`)
-
-* **Zero-Duplication Control Aliasing & Degenerate-Trial Exclusion:** Part 1's converged `baseline_seed*` on `optimal_backbone` is aliased directly as `Control_Optimal` without copying checkpoints on disk. Any structurally degenerate ablation (such as `Ablation_NoKD` when `optimal_backbone == teacher_backbone`, or high-capacity heuristics on `mit_b1`/`mit_b2`) is skipped by `ml_pipeline.py`, persisted to `skipped_ablations.json`, reported as `SKIPPED` in `analysis.json`, and strictly excluded from Benjamini-Hochberg FDR correction so it cannot dilute real p-values.
-* **Unbiased Dispersion, Paired CIs & Significance Markers:** Reports Mean mIoU $\pm$ unbiased sample standard deviation (`ddof=1`) across $N=5$ locked seeds. Executed ablations are tested against `Control_Optimal` via seed-aligned paired $t$-tests (`stats.ttest_rel`, logging `paired_seeds_tested`, `paired_mean_diff`, and 95% confidence intervals, with Welch's $t$-test fallback only when seeds do not overlap) adjusted via Benjamini-Hochberg FDR at $\alpha = 0.05$ [32], annotating `*` ($p < 0.05$), `**` ($p < 0.01$), and `***` ($p < 0.001$) directly on `ablation_statistics.png`.
-* **Strict, Honest Full-Test Manifold Projection:** `extract_modality_embeddings` and `extract_semantic_embeddings` sample tokens uniformly across *all* batches of `test.csv` with a seeded `np.random.default_rng(42)`—preventing first-batch sampling bias—after strict `weights_only=True` model loading (`encoder_only=True, strict=True` for Phase 1; `strict=True` for Phase 2). For `NaiveEarlyFusionPatchEmbed`, the renderer displays an explicit `N/A` panel rather than misleading identical overlapping manifolds. Safe projection bounds (`compute_safe_projection_params`) guard $n < 3$ and clamp t-SNE perplexity to $\min(45, \max(5, \lfloor (n - 1) / 3 \rfloor), n - 1)$ and UMAP `n_neighbors` to $\min(15, n - 1)$, rendering with `tab20`/`husl` palettes at `dpi=200`.
-
----
-
-## 7. Edge Deployment, Explainability & Pre-Flight Verification
-
-### 7.1 Edge ONNX Export (Jetson Orin Nano / Orange Pi 5)
-
-During the `export` phase, `export_to_onnx` (`train_downstream.py`) serializes the converged model with dynamic batch axes, constant folding, config-driven resolution, and physical-domain dummy inputs (Z-scored RGB + $[0.1, 1.0]$ Depth/Thermal). It defaults to `opset_version=16` via the TorchScript exporter (`dynamo=False` for opset $< 18$) to ensure native compatibility with Rockchip RKNN-Toolkit2 (Orange Pi 5 / RK3588) and NVIDIA TensorRT (Jetson Orin Nano) without failing C-API version downgrades [16, 17].
-
-> **Sensor Registration Note:** Because `ModalityIsolatedPatchEmbed` performs additive fusion at stride 4, field deployment on the Nuwa HP60C + $640 \times 512$ LWIR array requires extrinsic RGB-to-LWIR calibration (depth-guided warping/homography) within $< 4$ pixels prior to tensor concatenation.
-
-### 7.2 True Feature-Level Grad-CAM Explainability
-
-`SegmentationGradCAM` (`train_downstream.py`) hooks the intermediate post-ReLU fused feature tensor (`decode_head.linear_fuse[2]`, using a tensor-level backward hook rather than hooking raw output logits) and dynamically selects an active foreground defect class present in the validation mask to log spatial attention overlays every 5 epochs [20].
-
-> ![V2 GradCAM Explainability](assets/v2_Gradcam_mit_b2_b3.png)
->
-> **Figure 11:** Representative segmentation explainability overlays logged across training phases.
-
-### 7.3 Pre-Flight Validation (`validate_pipeline.py`)
-
-Before committing GPU-hours to the full $N=5$ matrix, `validate_pipeline.py` verifies nine invariants on synthetic physical-contract tensors:
-1. **Stem Calibration & Dropout Stability:** Verifies exact thermal identity gain ($2\sigma(0) = 1.0$), `forward_split` parity, and finite activations/gradients under 100% Depth+Thermal dropout.
-2. **JEPA Geometry & Predictor Non-Leakage:** Verifies asymmetric 2D PE ($\text{PE}(y, x) \ne \text{PE}(x, y)$), exact binary stride-32 latent masks, and zero `z_context` leakage in `SpatialJEPAPredictor`.
-3. **Phase 1 Encoder VICReg, Resume & EMA:** Verifies non-zero VICReg gradients in `context_encoder`, detached `target_encoder`, SMP-safe strict checkpoint reload, and active EMA target updates.
-4. **Phase 1 $\rightarrow$ Phase 2 Transfer & LoRA Integrity:** Verifies bit-exact `load_phase1_encoder_weights` transfer, `.q`/`.kv` $\rightarrow$ `.original_layer` key remapping, distinct LoRA rank dimensions ($r=4$ vs. $r=16$), custom `lora_alpha` buffer reload parity, and V1/V2 stem key compatibility.
-5. **Downstream V1/V2/V3, LLRD & Loss Masking:** Verifies forward/backward parity across all downstream versions, undecayed LLRD groups (`decode_head`, `patch_embed1.proj`, `lora_`), and `AlphaBalancedFocalGDLLoss` stability under `ignore_index=255` borders and all-ignore batches.
-6. **Cross-Ablation Teacher KD Reconstruction:** Verifies bit-exact `instantiate_model_from_checkpoint(..., strict=True)` reload across mismatched student/teacher stems and student-only KD gradients.
-7. **True `SegmentationGradCAM` Hook:** Verifies non-degenerate `[0, 1]` heatmaps from `decode_head.linear_fuse[2]` and clean hook removal.
-8. **ONNX Export, Opset Assertion & Runtime Parity:** Verifies exact `opset_version=16` graph metadata via `onnx.checker` and provider-matched dynamic-batch (`B=2`) PyTorch-vs-ONNXRuntime numerical parity (`max_abs_diff < 1e-4` and pixel `argmax` match).
-9. **Orchestrator & Analysis Invariants:** Verifies unknown ablation key rejection, strict `is_phase1_equivalent` missing-key rejection, `NaiveEarlyFusionPatchEmbed` `N/A` modality guard, and valid t-SNE perplexity / UMAP `n_neighbors` clamps across $n \ge 3$.
-
----
-
-## 8. Future Work
-
-1. **Full Execution of the Rectified V3 Benchmark & SOTA Comparisons:** Complete the $N=5$ multi-seed execution of the rectified `TMLPN_Downstream_v3` pipeline alongside head-to-head comparisons against SFDFNet [15] and re-benchmarked V1/V2 baselines on the locked stratified 3-way split, plus optional multi-scale TTA ($0.75\times, 1.0\times, 1.25\times$) evaluation.
-2. **Hardware-in-the-Loop Edge Latency Benchmarking (FPS):** Compile exported `opset_version=16` ONNX artifacts into FP16/INT8 TensorRT and RKNN engines to benchmark throughput (FPS), VRAM footprint, and power draw on NVIDIA Jetson Orin Nano and Orange Pi 5 endpoints [16, 17].
-3. **Field Transfer to the Nuwa HP60C + LWIR Fused Sensor System:** Deploy the validated `TMLPN_v3` foundation and segmentation pipeline onto extrinsically calibrated captures from our custom Nuwa HP60C RGB-D and $640 \times 512$ LWIR Vanadium Oxide sensor array for autonomous structural health monitoring.
-
----
-
-## References
-
-[1] He, K., Chen, X., Xie, S., Li, Y., Dollár, P., & Girshick, R. (2022). Masked autoencoders are scalable vision learners. *CVPR*.
-
-[2] Assran, M., Duval, Q., Misra, I., Bojanowski, P., Vincent, P., Rabbat, M., LeCun, Y., & Ballas, N. (2023). Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture. *CVPR*.
-
-[3] Girdhar, R., El-Nouby, A., Liu, Z., Singh, M., Alwala, K. V., Joulin, A., & Misra, I. (2023). ImageBind: One Embedding Space To Bind Them All. *CVPR*.
-
-[4] Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., Kaiser, Ł., & Polosukhin, I. (2017). Attention is all you need. *NeurIPS*.
-
-[5] Gupta, S., Hoffman, J., & Malik, J. (2016). Cross Modal Distillation for Supervision Transfer. *CVPR*.
-
-[6] He, K., Zhang, X., Ren, S., & Sun, J. (2015). Delving Deep into Rectifiers: Surpassing Human-Level Performance on ImageNet Classification. *ICCV*.
-
-[7] Zagoruyko, S., & Komodakis, N. (2017). DiracNets: Training Very Deep Neural Networks Without Skip-Connections. *arXiv preprint arXiv:1706.00388*.
-
-[8] Bao, H., Dong, L., Piao, S., & Wei, F. (2022). BEiT: BERT Pre-Training of Image Transformers. *ICLR*.
-
-[9] Xie, E., Wang, W., Yu, Z., Anandkumar, A., Alvarez, J. M., & Luo, P. (2021). SegFormer: Simple and Efficient Design for Semantic Segmentation with Transformers. *NeurIPS*.
-
-[10] Grill, J.-B., Strub, F., Altché, F., Tallec, C., Richemond, P. H., Buchatskaya, E., Doersch, C., Pires, B. A., Guo, Z. D., Azar, M. G., Piot, B., Kavukcuoglu, K., Munos, R., & Valko, M. (2020). Bootstrap your own latent: A new approach to self-supervised learning. *NeurIPS*.
-
-[11] Bardes, A., Ponce, J., & LeCun, Y. (2022). VICReg: Variance-Invariance-Covariance Regularization for Self-Supervised Learning. *ICLR*.
-
-[12] Lin, T.-Y., Goyal, P., Girshick, R., He, K., & Dollár, P. (2017). Focal Loss for Dense Object Detection. *ICCV*.
-
-[13] Sudre, C. H., Li, W., Vercauteren, T., Ourselin, S., & Jorge Cardoso, M. (2017). Generalised Dice overlap as a deep learning loss function for highly unbalanced segmentations. *DLMIA*.
-
-[14] Hinton, G., Vinyals, O., & Dean, J. (2015). Distilling the Knowledge in a Neural Network. *NIPS Deep Learning Workshop*.
-
-[15] An, G., Geng, Y., Fang, S., et al. (2025). SFDFNet: Leveraging spatial-frequency deep fusion for RGB-T semantic segmentation. *Image and Vision Computing*.
-
-[16] Mehta, S., & Rastegari, M. (2021). MobileViT: Light-weight, General-purpose, and Mobile-friendly Vision Transformer. *ICLR*.
-
-[17] Brenner, M., Reyes, N. H., Susnjak, T., & Barczak, A. L. C. (2026). MM5: Multimodal image capture and dataset generation for RGB, depth, thermal, UV, and NIR. *Information Fusion*, 126, 103516.
-
-[18] Brenner, M., Reyes, N., Susnjak, T., & Barczak, A. (2025). MM5: Multimodal Image Dataset. *figshare. Dataset*.
-
-[19] Deng, J., Dong, W., Socher, R., Li, L.-J., Li, K., & Fei-Fei, L. (2009). ImageNet: A large-scale hierarchical image database. *CVPR*.
-
-[20] Selvaraju, R. R., Cogswell, M., Das, A., Vedantam, R., Parikh, D., & Batra, D. (2017). Grad-CAM: Visual Explanations from Deep Networks via Gradient-based Localization. *ICCV*.
-
-[21] Bouthillier, X., Delaunay, P., Bronzi, M., Trofimov, A., Nichyporuk, B., Szeto, J., Sepahvand, N. M., Raff, E., Madan, K., Voleti, V., Kahou, S. E., Michalski, V., Serdyuk, D., Arbel, T., Pal, C., Varoquaux, G., & Vincent, P. (2021). Accounting for Variance in Machine Learning Benchmarks. *MLSys*.
-
-[22] Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., & Chen, W. (2021). LoRA: Low-Rank Adaptation of Large Language Models. *ICLR*.
-
-[23] Romero, A., Ballas, N., Kahou, S. E., Chassang, A., Gatta, C., & Bengio, Y. (2014). FitNets: Hints for Thin Deep Nets. *ICLR*.
-
-[24] Clark, K., Luong, M.-T., Le, Q. V., & Manning, C. D. (2020). ELECTRA: Pre-training Text Encoders as Discriminators Rather Than Generators. *ICLR*.
-
-[25] Shorten, C., & Khoshgoftaar, T. M. (2019). A survey on Image Data Augmentation for Deep Learning. *Journal of Big Data*, 6(1), 1-48.
-
-[26] Goyal, P., Dollár, P., Girshick, R., Noordhuis, P., Wesolowski, L., Kyrola, A., Tulloch, A., Jia, Y., & He, K. (2017). Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour. *arXiv preprint arXiv:1706.02677*.
-
-[27] Prechelt, L. (1998). Early Stopping - But When? In *Neural Networks: Tricks of the Trade* (pp. 55-69). Springer.
-
-[28] Shanmugam, D., Blalock, D., Balakrishnan, G., & Guttag, J. (2020). Better Aggregation in Test-Time Augmentation. *ICCV*.
-
-[29] Roy, A. G., Navab, N., & Wachinger, C. (2018). Concurrent Spatial and Channel 'Squeeze & Excitation' in Fully Convolutional Networks. *MICCAI*.
-
-[30] Hu, J., Shen, L., & Sun, G. (2018). Squeeze-and-Excitation Networks. *CVPR*.
-
-[31] Neverova, N., Wolf, C., Taylor, G., & Nebiyou, F. (2015). ModDrop: Adaptive Multi-Modal Dropout for Data Fusion. *CVPR*.
-
-[32] Benjamini, Y., & Hochberg, Y. (1995). Controlling the False Discovery Rate: A Practical and Powerful Approach to Multiple Testing. *Journal of the Royal Statistical Society: Series B*, 57(1), 289-300.
-
----
-
-## Acknowledgments & Citations
-
-This project was developed and evaluated using the MM5 Dataset. We thank the original authors for their work in multimodal data collection, hardware synchronization, and dataset curation.
-
-If you use this pipeline, architecture, or dataset in your research, please cite the primary publication and dataset repository:
-
-**Primary Publication:**
-
-> Brenner, M., Reyes, N. H., Susnjak, T., & Barczak, A. L. C. (2026). MM5: Multimodal image capture and dataset generation for RGB, depth, thermal, UV, and NIR. *Information Fusion*, 126, 103516.  
-> DOI: [https://doi.org/10.1016/j.inffus.2025.103516](https://doi.org/10.1016/j.inffus.2025.103516)
-
-**Dataset:**
-
-> Brenner, M., Reyes, N., Susnjak, T., & Barczak, A. (2025). MM5: Multimodal Image Dataset. *figshare. Dataset*.  
-> DOI: [https://doi.org/10.6084/m9.figshare.28722164](https://doi.org/10.6084/m9.figshare.28722164)
+## 11. References
+
+* Assran, M., Duval, Q., Misra, I., Bojanowski, P., Vincent, P., Rabbat, M., LeCun, Y., & Ballas, N. (2023). Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture. *CVPR*.
+* Bardes, A., Ponce, J., & LeCun, Y. (2022). VICReg: Variance-Invariance-Covariance Regularization for Self-Supervised Learning. *ICLR*.
+* Benjamini, Y., & Hochberg, Y. (1995). Controlling the False Discovery Rate: A Practical and Powerful Approach to Multiple Testing. *Journal of the Royal Statistical Society: Series B (Methodological)*, 57(1), 289–300.
+* Bouthillier, X., Delaunay, P., Bronzi, M., Trofimov, A., Nichyporuk, B., Szeto, J., ... & Vincent, P. (2021). Accounting for Variance in Machine Learning Benchmarks. *MLSys*.
+* Brenner, M., Reyes, N., Susnjak, T., & Barczak, A. (2025). *MM5: Multimodal Image Dataset*. figshare. Dataset. https://doi.org/10.6084/m9.figshare.28722164
+* Brenner, M., Reyes, N. H., Susnjak, T., & Barczak, A. L. C. (2026). MM5: Multimodal image capture and dataset generation for RGB, depth, thermal, UV, and NIR. *Information Fusion*, 126, 103516. https://doi.org/10.1016/j.inffus.2025.103516
+* Clark, K., Luong, M.-T., Le, Q. V., & Manning, C. D. (2020). ELECTRA: Pre-training Text Encoders as Discriminators Rather Than Generators. *ICLR*.
+* Dower, S. (2016). PEP 528 – Change Windows console encoding to UTF-8. *Python Enhancement Proposals*.
+* Eigen, D., & Fergus, R. (2015). Predicting Depth, Surface Normals and Semantic Labels with a Common Multi-Scale Convolutional Architecture. *ICCV*.
+* Gray, R. M., & Neuhoff, D. L. (1998). Quantization. *IEEE Transactions on Information Theory*, 44(6), 2325–2383.
+* Grill, J.-B., Strub, F., Altché, F., Tallec, C., Richemond, P. H., Buchatskaya, E., ... & Valko, M. (2020). Bootstrap Your Own Latent: A New Approach to Self-Supervised Learning. *NeurIPS*.
+* He, K., Zhang, X., Ren, S., & Sun, J. (2015). Delving Deep into Rectifiers: Surpassing Human-Level Performance on ImageNet Classification. *ICCV*.
+* Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., & Chen, W. (2022). LoRA: Low-Rank Adaptation of Large Language Models. *ICLR*.
+* Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard, A., Adam, H., & Kalenichenko, D. (2018). Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference. *CVPR*.
+* Kalamkar, D., Mudigere, D., Mellempudi, N., Das, D., Banerjee, K., Avancha, S., ... & Dubey, P. (2019). A Study of BFLOAT16 for Deep Learning Training. *arXiv preprint arXiv:1905.12322*.
+* Kohavi, R. (1995). A Study of Cross-Validation and Bootstrap for Accuracy Estimation and Model Selection. *IJCAI*.
+* Lin, T.-Y., Goyal, P., Girshick, R., He, K., & Dollár, P. (2017). Focal Loss for Dense Object Detection. *ICCV*.
+* Loshchilov, I., & Hutter, F. (2017). SGDR: Stochastic Gradient Descent with Warm Restarts. *ICLR*.
+* Loshchilov, I., & Hutter, F. (2019). Decoupled Weight Decay Regularization. *ICLR*.
+* Nagel, M., Fournarakis, M., Amjad, R. A., Bondarenko, Y., van Baalen, M., & Blankevoort, T. (2021). A White Paper on Neural Network Quantization. *arXiv preprint arXiv:2106.08295*.
+* Neverova, N., Wolf, C., Taylor, G., & Nebiyou, F. (2015). ModDrop: Adaptive Multi-Modal Dropout for Data Fusion. *CVPR*.
+* Paszke, A., Gross, S., Massa, F., Lerer, A., Bradbury, J., Chanan, G., ... & Chintala, S. (2019). PyTorch: An Imperative Style, High-Performance Deep Learning Library. *NeurIPS*.
+* Romero, A., Ballas, N., Kahou, S. E., Chassang, A., Gatta, C., & Bengio, Y. (2015). FitNets: Hints for Thin Deep Nets. *ICLR*.
+* Roy, A. G., Navab, N., & Wachinger, C. (2018). Concurrent Spatial and Channel 'Squeeze & Excitation' in Fully Convolutional Networks. *MICCAI*.
+* Sechidis, K., Tsoumakas, G., & Vlahavas, I. (2011). On the Stratification of Multi-Label Data. *ECML-PKDD*.
+* Selvaraju, R. R., Cogswell, M., Das, A., Vedantam, R., Parikh, D., & Batra, D. (2017). Grad-CAM: Visual Explanations from Deep Networks via Gradient-based Localization. *ICCV*.
+* Stinner, V. (2016). PEP 540 – Add a new UTF-8 Mode. *Python Enhancement Proposals*.
+* Sudre, C. H., Li, W., Vercauteren, T., Ourselin, S., & Jorge Cardoso, M. (2017). Generalised Dice Overlap as a Deep Learning Loss Function for Highly Unbalanced Segmentations. *DLMIA / MICCAI*.
+* Wu, Y., & He, K. (2018). Group Normalization. *ECCV*.
+* Xie, E., Wang, W., Yu, Z., Anandkumar, A., Alvarez, J. M., & Luo, P. (2021). SegFormer: Simple and Efficient Design for Semantic Segmentation with Transformers. *NeurIPS*.
+* Zagoruyko, S., & Komodakis, N. (2017). DiracNets: Training Very Deep Neural Networks Without Skip-Connections. *arXiv preprint arXiv:1706.00388*.
