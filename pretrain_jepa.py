@@ -114,6 +114,11 @@ def main():
     modality_dropout_prob = cfg.get('modality_dropout_prob', 0.15) if enable_modality_dropout else 0.0
     vicreg_weight = float(cfg.get('jepa', {}).get('vicreg_weight', 0.1))
 
+    # Avoid per-epoch Windows spawn/teardown churn by reusing persistent workers across epochs
+    default_workers = 2 if os.name == 'nt' else 4
+    num_workers = int(cfg.get('num_workers', default_workers))
+    use_persistent_workers = num_workers > 0
+
     weight_dir = os.path.join("weights", model_name, dataset_name, trial_name)
     os.makedirs(weight_dir, exist_ok=True)
     ckpt_path = os.path.join(weight_dir, f"jepa_checkpoint_{cfg['backbone']}.pt")
@@ -136,6 +141,7 @@ def main():
     print(f"[*] Context Consistency Evaluated      : {enable_context}")
     print(f"[*] Covariance Penalty Evaluated       : {enable_covariance}")
     print(f"[*] Modality Dropout Regularizer       : {enable_modality_dropout} (Rate: {modality_dropout_prob})")
+    print(f"[*] DataLoader Workers                 : {num_workers} (persistent={use_persistent_workers})")
     print("=" * 60 + "\n")
 
     splits_root = os.path.join("data", "splits")
@@ -152,16 +158,20 @@ def main():
     dl_generator = torch.Generator()
     dl_generator.manual_seed(active_seed)
 
-    dataloader = DataLoader(
-        dataset,
+    dl_kwargs = dict(
         batch_size=cfg['batch_size'],
         shuffle=True,
-        num_workers=4,
+        num_workers=num_workers,
         pin_memory=(DEVICE.type == 'cuda'),
         drop_last=True,
         worker_init_fn=seed_worker,
-        generator=dl_generator
+        generator=dl_generator,
     )
+    if use_persistent_workers:
+        dl_kwargs['persistent_workers'] = True
+        dl_kwargs['prefetch_factor'] = 2
+
+    dataloader = DataLoader(dataset, **dl_kwargs)
 
     if len(dataloader) == 0:
         raise RuntimeError(

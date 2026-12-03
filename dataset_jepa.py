@@ -12,12 +12,20 @@ from torch.utils.data import Dataset
 import torchvision.transforms.functional as TF
 from torchvision.transforms import InterpolationMode
 
+# Disable OpenCV internal thread pools and OpenCL to prevent native access violations
+# and thread oversubscription under Windows multiprocessing DataLoader workers.
+cv2.setNumThreads(0)
+cv2.ocl.setUseOpenCL(False)
+
 
 def seed_worker(worker_id: int) -> None:
     """
     Seeds Python random and NumPy random generators deterministically inside
-    each DataLoader worker process using the PyTorch worker initial seed.
+    each DataLoader worker process using the PyTorch worker initial seed, and
+    enforces single-threaded CPU-only OpenCV execution inside every worker.
     """
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
     worker_seed = torch.initial_seed() % (2 ** 32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
@@ -70,7 +78,7 @@ class BaseRGBDTDataset(Dataset):
     def _load_metadata(self) -> Dict[str, Any]:
         meta_path = os.path.join(self.data_dir, 'metadata.json')
         if os.path.exists(meta_path):
-            with open(meta_path, 'r') as f:
+            with open(meta_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
         print("[!] WARNING: metadata.json not found. Falling back to default 16-bit sensor scales.")
         return {}

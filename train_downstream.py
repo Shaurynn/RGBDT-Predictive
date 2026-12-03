@@ -45,7 +45,7 @@ def atomic_torch_save(obj, path: str) -> None:
 def atomic_json_save(obj, path: str) -> None:
     """Prevents truncated JSON metadata or caches if the process is terminated mid-write."""
     tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=4)
     os.replace(tmp_path, path)
 
@@ -489,7 +489,7 @@ class ExperimentManager:
         return state
 
     def _resume_run(self, run_dir: str):
-        with open(os.path.join(run_dir, "state.json"), 'r') as f:
+        with open(os.path.join(run_dir, "state.json"), 'r', encoding='utf-8') as f:
             state = json.load(f)
         state["is_resume"] = True
         return state
@@ -555,7 +555,7 @@ class SegmentationGradCAM:
 
 def get_dynamic_class_count(data_dir: str) -> int:
     class_file = os.path.join(data_dir, "classes.txt")
-    with open(class_file, "r") as f:
+    with open(class_file, "r", encoding="utf-8") as f:
         return len([line for line in f if line.strip()])
 
 
@@ -573,7 +573,7 @@ def compute_dataset_statistics(dataset_name: str, splits_root: str, img_size, nu
         f"class_loss_weights_{img_size[0]}x{img_size[1]}_c{num_classes}_{manifest_hash}.json"
     )
     if os.path.exists(cache_path):
-        with open(cache_path, "r") as f:
+        with open(cache_path, "r", encoding="utf-8") as f:
             cached = json.load(f)
         if len(cached.get("alpha", [])) == num_classes and len(cached.get("gdl", [])) == num_classes:
             return cached["alpha"], cached["gdl"]
@@ -587,7 +587,11 @@ def compute_dataset_statistics(dataset_name: str, splits_root: str, img_size, nu
         enable_augmentation=False,
         modality_dropout_prob=0.0
     )
-    stats_loader = DataLoader(stats_dataset, batch_size=8, shuffle=False, num_workers=4)
+    stats_workers = 0 if os.name == 'nt' else 4
+    stats_loader_kwargs = dict(batch_size=8, shuffle=False, num_workers=stats_workers)
+    if stats_workers > 0:
+        stats_loader_kwargs['worker_init_fn'] = seed_worker
+    stats_loader = DataLoader(stats_dataset, **stats_loader_kwargs)
 
     pixel_counts = torch.zeros((num_classes,), dtype=torch.float64)
     for batch in stats_loader:
@@ -875,22 +879,45 @@ def main():
     dl_generator = torch.Generator()
     dl_generator.manual_seed(active_seed)
 
-    train_loader = DataLoader(
-        train_dataset,
+    # Prevent Windows spawn/teardown churn: keep persistent workers on train_loader
+    # and run small val/test splits in the main process (num_workers=0 on Windows).
+    default_train_workers = 2 if os.name == 'nt' else 4
+    default_eval_workers = 0 if os.name == 'nt' else 4
+    train_num_workers = int(cfg.get('num_workers', default_train_workers))
+    eval_num_workers = int(cfg.get('eval_num_workers', default_eval_workers))
+    use_persistent_train = train_num_workers > 0
+    use_persistent_eval = eval_num_workers > 0
+
+    print(
+        f"[*] DataLoader Config | Train workers: {train_num_workers} "
+        f"(persistent={use_persistent_train}) | Eval/Test workers: {eval_num_workers} "
+        f"(persistent={use_persistent_eval})"
+    )
+
+    train_dl_kwargs = dict(
         batch_size=cfg['batch_size'],
         shuffle=True,
-        num_workers=4,
+        num_workers=train_num_workers,
         pin_memory=(DEVICE.type == 'cuda'),
         worker_init_fn=seed_worker,
-        generator=dl_generator
+        generator=dl_generator,
     )
-    val_loader = DataLoader(
-        val_dataset,
+    if use_persistent_train:
+        train_dl_kwargs['persistent_workers'] = True
+        train_dl_kwargs['prefetch_factor'] = 2
+    train_loader = DataLoader(train_dataset, **train_dl_kwargs)
+
+    val_dl_kwargs = dict(
         batch_size=cfg['batch_size'],
         shuffle=False,
-        num_workers=4,
-        pin_memory=(DEVICE.type == 'cuda')
+        num_workers=eval_num_workers,
+        pin_memory=(DEVICE.type == 'cuda'),
     )
+    if use_persistent_eval:
+        val_dl_kwargs['worker_init_fn'] = seed_worker
+        val_dl_kwargs['persistent_workers'] = True
+        val_dl_kwargs['prefetch_factor'] = 2
+    val_loader = DataLoader(val_dataset, **val_dl_kwargs)
 
     # Reconstruct Teacher strictly from its own checkpoint topology (never student ablation kwargs)
     teacher_bb = cfg.get('teacher_backbone', 'mit_b5')
@@ -990,7 +1017,7 @@ def main():
         hpo_params_path = find_hpo_best_params(manager.model_dir)
         if hpo_params_path and os.path.exists(hpo_params_path):
             print(f"[*] Loading HPO optimal hyperparameters from: {hpo_params_path}")
-            with open(hpo_params_path, 'r') as f:
+            with open(hpo_params_path, 'r', encoding='utf-8') as f:
                 best_params = json.load(f)
             lr = float(best_params.get("lr", lr))
             weight_decay = float(best_params.get("weight_decay", weight_decay))
@@ -1252,7 +1279,15 @@ def main():
             splits_root=splits_root,
             image_size=img_size
         )
-        test_loader_tta = DataLoader(test_dataset_tta, batch_size=1, shuffle=False, num_workers=4)
+        test_dl_kwargs = dict(
+            batch_size=1,
+            shuffle=False,
+            num_workers=eval_num_workers,
+            pin_memory=(DEVICE.type == 'cuda'),
+        )
+        if eval_num_workers > 0:
+            test_dl_kwargs['worker_init_fn'] = seed_worker
+        test_loader_tta = DataLoader(test_dataset_tta, **test_dl_kwargs)
 
         model.eval()
         base_test_iou = IoUMetric(NUM_CLASSES, DEVICE)
