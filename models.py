@@ -1,5 +1,6 @@
 import copy
 import math
+from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -385,10 +386,14 @@ class SegFormerAllMLPDecoder(nn.Module):
 
 class TMLPN_Downstream_v1(nn.Module):
     def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1',
-                 isolated_stem: bool = True, dual_scale_phys: bool = True):
+                 isolated_stem: bool = True, dual_scale_phys: bool = True,
+                 encoder_weights: Optional[str] = None):
         super().__init__()
         self.isolated_stem = isolated_stem
-        self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
+        self.encoder_weights = encoder_weights
+        self.context_encoder = smp.encoders.get_encoder(
+            backbone_name, in_channels=3, weights=encoder_weights
+        )
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
@@ -414,10 +419,13 @@ class TMLPN_Downstream_v1(nn.Module):
 class TMLPN_Downstream_v2(nn.Module):
     def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1', isolated_stem: bool = True,
                  use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0,
-                 dual_scale_phys: bool = True):
+                 dual_scale_phys: bool = True, encoder_weights: Optional[str] = None):
         super().__init__()
         self.isolated_stem = isolated_stem
-        self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
+        self.encoder_weights = encoder_weights
+        self.context_encoder = smp.encoders.get_encoder(
+            backbone_name, in_channels=3, weights=encoder_weights
+        )
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
             self.context_encoder.patch_embed1.proj = ModalityIsolatedPatchEmbed(
@@ -447,10 +455,13 @@ class TMLPN_Downstream_v3(nn.Module):
     def __init__(self, num_classes: int = 10, backbone_name: str = 'mit_b1', isolated_stem: bool = True,
                  enable_dirac: bool = True, enable_scse: bool = True,
                  use_lora: bool = False, lora_r: int = 8, lora_alpha: float = 16.0,
-                 dual_scale_phys: bool = True):
+                 dual_scale_phys: bool = True, encoder_weights: Optional[str] = None):
         super().__init__()
         self.isolated_stem = isolated_stem
-        self.context_encoder = smp.encoders.get_encoder(backbone_name, in_channels=3, weights=None)
+        self.encoder_weights = encoder_weights
+        self.context_encoder = smp.encoders.get_encoder(
+            backbone_name, in_channels=3, weights=encoder_weights
+        )
 
         original_proj = self.context_encoder.patch_embed1.proj
         if self.isolated_stem:
@@ -493,6 +504,7 @@ def instantiate_model_from_checkpoint(ModelClass, num_classes: int, backbone: st
       only (via nn.Module.load_state_dict to bypass SMP's override) while leaving `decode_head`
       randomly initialized.
     - When `encoder_only=False` (Phase 2 weights), enforces `strict` across the full model.
+    Always passes `encoder_weights=None` because checkpoint weights immediately overwrite the encoder.
     """
     is_isolated = any('rgb_proj' in k for k in state_dict.keys())
     has_scse = any('scse_gate' in k for k in state_dict.keys())
@@ -522,6 +534,7 @@ def instantiate_model_from_checkpoint(ModelClass, num_classes: int, backbone: st
         "backbone_name": backbone,
         "isolated_stem": is_isolated,
         "dual_scale_phys": has_dual_scale_phys,
+        "encoder_weights": None,
     }
     if ModelClass.__name__ == "TMLPN_Downstream_v3":
         model_kwargs.update({

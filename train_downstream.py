@@ -5,6 +5,7 @@ import math
 import random
 import hashlib
 import datetime
+from typing import Optional
 import cv2
 import optuna
 import numpy as np
@@ -59,6 +60,18 @@ def compute_file_sha256(path: str, prefix_len: int = 12) -> str:
     return hasher.hexdigest()[:prefix_len]
 
 
+def normalize_encoder_weights(value) -> Optional[str]:
+    """Normalizes YAML/CLI encoder_weights values into a valid SMP weight tag or None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"none", "null", "random", "scratch"}:
+            return None
+        return cleaned
+    return str(value)
+
+
 def load_phase1_encoder_weights(context_encoder: nn.Module, pt_weights_path: str, device: torch.device) -> None:
     """
     Loads Phase 1 MM-JEPA context_encoder weights into Phase 2 safely:
@@ -98,12 +111,14 @@ def load_phase1_encoder_weights(context_encoder: nn.Module, pt_weights_path: str
 
 def build_model_kwargs(ModelClass, num_classes: int, backbone_name: str, isolated_stem: bool,
                        enable_dirac: bool, enable_scse: bool,
-                       use_lora: bool, lora_r: int, lora_alpha: int) -> dict:
+                       use_lora: bool, lora_r: int, lora_alpha: int,
+                       encoder_weights: Optional[str] = None) -> dict:
     """Constructs architecture-valid kwargs across V1, V2, and V3 downstream classes."""
     kwargs = {
         "num_classes": num_classes,
         "backbone_name": backbone_name,
         "isolated_stem": isolated_stem,
+        "encoder_weights": encoder_weights,
     }
     if ModelClass.__name__ == "TMLPN_Downstream_v3":
         kwargs.update({
@@ -443,13 +458,34 @@ def find_hpo_best_params(model_dir: str):
 
 
 class ExperimentManager:
-    def __init__(self, model_instance, dataset: str = "MM5", backbone: str = "mit_b1", base_dir: str = "results"):
-        self.model_name = model_instance.__class__.__name__
+    def __init__(self, model_name: str, dataset: str = "MM5", backbone: str = "mit_b1", base_dir: str = "results"):
+        self.model_name = model_name if isinstance(model_name, str) else model_name.__class__.__name__
         self.dataset = dataset
         self.backbone = backbone
         self.model_dir = os.path.join(base_dir, self.model_name, self.dataset, self.backbone)
         os.makedirs(self.model_dir, exist_ok=True)
         self.phase_sequence = list(PHASE_SEQUENCE)
+
+    def _read_provenance(self, run_dir: str) -> dict:
+        """Reads Phase 1 / encoder initialization provenance from a completed phase directory."""
+        provenance = {
+            "phase1_weights_loaded": None,
+            "phase1_weights_path": None,
+            "encoder_init_source": None,
+        }
+        for candidate_name in ("results.json", "state.json"):
+            candidate_path = os.path.join(run_dir, candidate_name)
+            if not os.path.exists(candidate_path):
+                continue
+            try:
+                with open(candidate_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                continue
+            for key in provenance:
+                if provenance[key] is None and key in payload and payload[key] is not None:
+                    provenance[key] = payload[key]
+        return provenance
 
     def detect_state(self):
         existing_runs = sorted(glob.glob(os.path.join(self.model_dir, "*_*")))
@@ -463,22 +499,30 @@ class ExperimentManager:
                 return None
             next_phase = self.phase_sequence[self.phase_sequence.index(current_phase) + 1]
             inherit_weights = os.path.join(latest_run, "best_model.pt")
-            return self._create_new_run(next_phase, resume_from=inherit_weights)
+            provenance = self._read_provenance(latest_run)
+            if provenance["phase1_weights_loaded"] is None:
+                # Fallback to Baseline artifact when advancing from legacy phases that lacked provenance fields
+                baseline_runs = sorted(glob.glob(os.path.join(self.model_dir, "*_Baseline")))
+                if baseline_runs:
+                    provenance = self._read_provenance(baseline_runs[-1])
+            return self._create_new_run(next_phase, resume_from=inherit_weights, provenance=provenance)
         return self._resume_run(latest_run)
 
-    def _create_new_run(self, phase: str, resume_from):
+    def _create_new_run(self, phase: str, resume_from, provenance: Optional[dict] = None):
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = os.path.join(self.model_dir, f"{timestamp}_{phase.capitalize()}")
         os.makedirs(run_dir)
         os.makedirs(os.path.join(run_dir, "weights"))
         os.makedirs(os.path.join(run_dir, "logs"))
+        prov = provenance or {}
         state = {
             "run_dir": run_dir,
             "phase": phase,
             "is_resume": False,
             "inherit_weights": resume_from,
-            "phase1_weights_loaded": None,
-            "phase1_weights_path": None,
+            "phase1_weights_loaded": prov.get("phase1_weights_loaded", None),
+            "phase1_weights_path": prov.get("phase1_weights_path", None),
+            "encoder_init_source": prov.get("encoder_init_source", None),
             "start_epoch": 0,
             "best_miou": -1.0,
             "best_train_loss": None,
@@ -669,8 +713,13 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
     use_bf16 = (device.type == 'cuda')
     hpo_epochs = int(cfg_hpo.get('epochs_per_trial', 30))
 
+    # Avoid repeated ImageNet disk reloads across Optuna trials when inherited weights exist
+    hpo_model_kwargs = dict(model_kwargs)
+    if inherit_weights and os.path.exists(inherit_weights):
+        hpo_model_kwargs["encoder_weights"] = None
+
     def objective(trial):
-        model = ModelClass(**model_kwargs).to(device)
+        model = ModelClass(**hpo_model_kwargs).to(device)
         if inherit_weights and os.path.exists(inherit_weights):
             model.load_state_dict(torch.load(inherit_weights, map_location=device, weights_only=True), strict=True)
 
@@ -818,6 +867,9 @@ def main():
     lora_r = cfg.get('lora', {}).get('r', 8)
     lora_alpha = cfg.get('lora', {}).get('alpha', 16)
     llrd_decay = float(ablation_cfg.get('llrd_decay', cfg.get('llrd_decay', 0.85)))
+    encoder_weights_cfg = normalize_encoder_weights(
+        ablation_cfg.get('encoder_weights', cfg.get('encoder_weights', None))
+    )
 
     high_capacity_backbones = {'mit_b3', 'mit_b4', 'mit_b5'}
     if use_lora and ablation_cfg.get('dynamic_lora_rank', False) and cfg['backbone'] in high_capacity_backbones:
@@ -830,6 +882,31 @@ def main():
         print(f"[*] Adaptive LLRD Active: Enforcing steeper gradient decay for {cfg['backbone']} (0.75)")
         llrd_decay = 0.75
 
+    isolated_backbone = f"{cfg['backbone']}_{trial_name}" if trial_name != "baseline" else cfg['backbone']
+    manager = ExperimentManager(model_name=ModelClass.__name__, dataset=dataset_name, backbone=isolated_backbone)
+    state = manager.detect_state()
+    if state is None:
+        return
+    run_dir, phase = state["run_dir"], state["phase"]
+    checkpoint_path = os.path.join(run_dir, "checkpoint.pt")
+
+    # Resolve Phase 1 JEPA encoder checkpoint before instantiating the model so we only load
+    # external pretrained encoder weights (e.g., ImageNet) when starting a fresh Baseline without JEPA weights.
+    pt_weights = None
+    if phase == "baseline" and not os.path.exists(checkpoint_path):
+        candidate_pt = os.path.join("weights", ModelClass.__name__, dataset_name, trial_name, f"jepa_context_encoder_{cfg['backbone']}.pt")
+        if not os.path.exists(candidate_pt) and trial_name.startswith(("baseline", "Control_Optimal")):
+            fallback_pt = os.path.join("weights", ModelClass.__name__, dataset_name, f"baseline_seed{active_seed}", f"jepa_context_encoder_{cfg['backbone']}.pt")
+            if os.path.exists(fallback_pt):
+                candidate_pt = fallback_pt
+        pt_weights = candidate_pt
+
+    load_external_encoder_weights = (
+        encoder_weights_cfg
+        if (phase == "baseline" and not os.path.exists(checkpoint_path) and not (pt_weights and os.path.exists(pt_weights)))
+        else None
+    )
+
     model_kwargs = build_model_kwargs(
         ModelClass=ModelClass,
         num_classes=NUM_CLASSES,
@@ -839,23 +916,23 @@ def main():
         enable_scse=ablation_cfg.get('enable_scse', True),
         use_lora=use_lora,
         lora_r=lora_r,
-        lora_alpha=lora_alpha
+        lora_alpha=lora_alpha,
+        encoder_weights=load_external_encoder_weights
     )
 
     model = ModelClass(**model_kwargs).to(DEVICE)
-
-    isolated_backbone = f"{cfg['backbone']}_{trial_name}" if trial_name != "baseline" else cfg['backbone']
-    manager = ExperimentManager(model_instance=model, dataset=dataset_name, backbone=isolated_backbone)
-    state = manager.detect_state()
-    if state is None:
-        return
-    run_dir, phase = state["run_dir"], state["phase"]
 
     # Fast-path export phase without spinning up training DataLoaders or dataset statistics
     if phase == "export":
         onnx_opset = int(cfg.get('onnx_opset', 16))
         export_to_onnx(model, state["inherit_weights"], run_dir, DEVICE, img_size=img_size, opset_version=onnx_opset)
-        atomic_json_save({"phase": phase, "onnx_opset": onnx_opset}, os.path.join(run_dir, "results.json"))
+        atomic_json_save({
+            "phase": phase,
+            "onnx_opset": onnx_opset,
+            "phase1_weights_loaded": state.get("phase1_weights_loaded", None),
+            "phase1_weights_path": state.get("phase1_weights_path", None),
+            "encoder_init_source": state.get("encoder_init_source", None),
+        }, os.path.join(run_dir, "results.json"))
         return
 
     # Deterministic full-split class statistics (never perturbs train_loader RNG)
@@ -952,24 +1029,30 @@ def main():
         early_stop_patience = int(patience_cfg)
 
     # Gate Phase 1 encoder loading on checkpoint.pt absence so Epoch-1 crashes still inherit JEPA weights.
-    # Restrict baseline_seed* fallback strictly to baseline/Control_Optimal so Phase-1-divergent ablations
-    # can never silently inherit Control_Optimal's foundation weights.
-    checkpoint_path = os.path.join(run_dir, "checkpoint.pt")
     if phase == "baseline" and not os.path.exists(checkpoint_path):
-        pt_weights = os.path.join("weights", model.__class__.__name__, dataset_name, trial_name, f"jepa_context_encoder_{cfg['backbone']}.pt")
-        if not os.path.exists(pt_weights) and trial_name.startswith(("baseline", "Control_Optimal")):
-            fallback_pt = os.path.join("weights", model.__class__.__name__, dataset_name, f"baseline_seed{active_seed}", f"jepa_context_encoder_{cfg['backbone']}.pt")
-            if os.path.exists(fallback_pt):
-                pt_weights = fallback_pt
-        if os.path.exists(pt_weights):
+        if pt_weights and os.path.exists(pt_weights):
             print(f"[*] Injecting Phase 1 MM-JEPA Foundation Weights: {pt_weights}")
             load_phase1_encoder_weights(model.context_encoder, pt_weights, DEVICE)
             state["phase1_weights_loaded"] = True
             state["phase1_weights_path"] = pt_weights
-        else:
-            print(f"[!] WARNING: Phase 1 encoder weights not found at {pt_weights}. Training from random initialization!")
+            state["encoder_init_source"] = "phase1_jepa"
+        elif load_external_encoder_weights:
+            print(
+                f"[*] Phase 1 JEPA weights absent at {pt_weights}. "
+                f"Initialized '{cfg['backbone']}' encoder from pretrained '{load_external_encoder_weights}' weights "
+                f"(with freshly initialized physical stem and decoder)."
+            )
             state["phase1_weights_loaded"] = False
             state["phase1_weights_path"] = None
+            state["encoder_init_source"] = f"pretrained_{load_external_encoder_weights}"
+        else:
+            print(
+                f"[!] WARNING: Phase 1 encoder weights not found at {pt_weights} and encoder_weights=None. "
+                f"Training from random initialization!"
+            )
+            state["phase1_weights_loaded"] = False
+            state["phase1_weights_path"] = None
+            state["encoder_init_source"] = "random_init"
         atomic_json_save(state, os.path.join(run_dir, "state.json"))
 
     if phase in ["baseline", "hpo", "hero"]:
@@ -1002,6 +1085,9 @@ def main():
             "phase": phase,
             "best_mIoU": score,
             "val_mIoU_checkpoint": score,
+            "phase1_weights_loaded": state.get("phase1_weights_loaded", None),
+            "phase1_weights_path": state.get("phase1_weights_path", None),
+            "encoder_init_source": state.get("encoder_init_source", None),
             "kd_active": kd_active,
             "teacher_checkpoint": teacher_ckpt_path if kd_active else None
         }, os.path.join(run_dir, "results.json"))
@@ -1038,11 +1124,15 @@ def main():
     if phase == "microtune":
         print("\n[*] Initializing Microtune Phase")
         if use_lora:
-            print(f"[*] LoRA Active (r={lora_r}, alpha={lora_alpha}): Tuning Decoder, Modality-Isolated Stem, and Low-Rank matrices.")
+            llrd_desc = f"LLRD={llrd_decay}" if llrd_decay < 1.0 else "flat LR (LLRD disabled)"
+            print(f"[*] LoRA Active (r={lora_r}, alpha={lora_alpha}, {llrd_desc}): Tuning Decoder, Modality-Isolated Stem, and Low-Rank matrices.")
             for name, param in model.named_parameters():
                 param.requires_grad = ('lora_' in name or 'decode_head' in name or 'patch_embed1.proj' in name)
         else:
-            print("[*] LoRA Inactive: Full backbone unfreezing with Layer-Wise Learning Rate Decay (LLRD).")
+            if llrd_decay < 1.0:
+                print(f"[*] LoRA Inactive: Full backbone unfreezing with Layer-Wise Learning Rate Decay (LLRD={llrd_decay}).")
+            else:
+                print(f"[*] LoRA Inactive: Full backbone unfreezing with uniform learning rate (LLRD disabled, decay={llrd_decay}).")
             for param in model.parameters():
                 param.requires_grad = True
 
@@ -1074,6 +1164,8 @@ def main():
         "lora_r": lora_r,
         "lora_alpha": lora_alpha,
         "llrd_decay": llrd_decay,
+        "encoder_weights": encoder_weights_cfg,
+        "encoder_init_source": state.get("encoder_init_source", None),
         "modality_dropout_prob": modality_dropout_prob,
         "teacher_checkpoint": teacher_ckpt_path if kd_active else None,
     }
@@ -1256,6 +1348,7 @@ def main():
         "hyperparameters": active_hparams,
         "phase1_weights_loaded": state.get("phase1_weights_loaded", None),
         "phase1_weights_path": state.get("phase1_weights_path", None),
+        "encoder_init_source": state.get("encoder_init_source", None),
         "kd_active": kd_active,
         "teacher_checkpoint": teacher_ckpt_path if kd_active else None,
         "val_mIoU_checkpoint": state.get("best_miou", 0.0),

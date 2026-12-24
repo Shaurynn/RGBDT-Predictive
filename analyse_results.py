@@ -21,10 +21,14 @@ import models
 
 warnings.filterwarnings("ignore", message=".*n_jobs value 1 overridden.*")
 
-# Ablation variants that require a specific non-default control to avoid confounding factors
+# Ablation and control variants that require a specific non-default reference to avoid confounding factors
 CUSTOM_CONTROL_PAIRS = {
     "Ablation_NoDynamicLoRA": "Ablation_WithLoRA",
+    "Control_NoJEPA_ImageNet": "Ablation_NoKD_NoLLRD",
+    "Control_NoJEPA_RandomInit": "Ablation_NoKD_NoLLRD",
 }
+
+REF_FOOTNOTE_MARKERS = ("†", "‡", "§", "¶")
 
 
 def parse_args():
@@ -52,9 +56,17 @@ def parse_args():
 def atomic_json_save(obj, path: str) -> None:
     """Prevents truncated JSON evaluation summaries if the process is terminated mid-write."""
     tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=4)
     os.replace(tmp_path, path)
+
+
+def sort_seed_keys(seed_keys) -> list:
+    """Sorts seed identifiers numerically when integer-parseable, preserving deterministic ordering."""
+    return sorted(
+        seed_keys,
+        key=lambda s: (0, int(s)) if str(s).isdigit() else (1, str(s))
+    )
 
 
 def sample_std(values: list) -> float:
@@ -105,6 +117,86 @@ def render_na_panel(ax, title: str, message: str) -> None:
     ax.set_yticks([])
 
 
+def summarize_phase_seed_map(seed_data: dict) -> dict:
+    """Aggregates per-seed metrics in numeric seed order with unbiased sample SD (ddof=1)."""
+    ordered_seeds = sort_seed_keys(seed_data.keys())
+    scores = [seed_data[s]["mIoU"] for s in ordered_seeds]
+    val_scores = [
+        seed_data[s]["val_mIoU"] for s in ordered_seeds
+        if isinstance(seed_data[s]["val_mIoU"], (int, float)) and seed_data[s]["val_mIoU"] >= 0.0
+    ]
+    raw_t_loss = [
+        seed_data[s]["train_loss"] for s in ordered_seeds
+        if isinstance(seed_data[s]["train_loss"], (int, float))
+    ]
+    raw_v_loss = [
+        seed_data[s]["val_loss"] for s in ordered_seeds
+        if isinstance(seed_data[s]["val_loss"], (int, float))
+    ]
+    return {
+        "seeds_evaluated": len(scores),
+        "seeds": [int(s) if str(s).isdigit() else s for s in ordered_seeds],
+        "mean_mIoU": round(float(np.mean(scores)), 4),
+        "std_dev": round(sample_std(scores), 4),
+        "mean_val_mIoU": round(float(np.mean(val_scores)), 4) if val_scores else None,
+        "mean_train_loss": round(float(np.mean(raw_t_loss)), 4) if raw_t_loss else None,
+        "mean_val_loss": round(float(np.mean(raw_v_loss)), 4) if raw_v_loss else None,
+        "raw_scores": scores
+    }
+
+
+def resolve_phase1_weights_for_run(model_name: str, dataset: str, parent_folder: str,
+                                   backbone: str, trial_base: str, trial_name: str,
+                                   p2_weights_path: str):
+    """
+    Resolves Phase 1 foundation encoder weights for manifold projection using:
+    1. Direct trial-scoped weight path under weights/<model>/<dataset>/<trial_name>/.
+    2. Provenance metadata (`phase1_weights_loaded`, `phase1_weights_path`) in results.json
+       or sibling *_Baseline/results.json so cloned ablations locate their true Phase 1 weights
+       while No-JEPA controls strictly render Phase 2 only.
+    3. Controlled baseline_seed42 fallback strictly for baseline / Control_Optimal.
+    """
+    p1_weights = os.path.join("weights", model_name, dataset, trial_name, f"jepa_context_encoder_{backbone}.pt")
+    if os.path.exists(p1_weights):
+        return p1_weights
+
+    # Inspect run and baseline provenance before applying any fallback
+    run_dir = os.path.dirname(p2_weights_path)
+    parent_dir = os.path.dirname(run_dir)
+    candidate_jsons = [os.path.join(run_dir, "results.json")]
+    baseline_dirs = sorted(glob.glob(os.path.join(parent_dir, "*_Baseline")))
+    if baseline_dirs:
+        candidate_jsons.append(os.path.join(baseline_dirs[-1], "results.json"))
+
+    for meta_path in candidate_jsons:
+        if not os.path.exists(meta_path):
+            continue
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            continue
+
+        loaded_flag = meta.get("phase1_weights_loaded")
+        recorded_path = meta.get("phase1_weights_path")
+        if loaded_flag is False:
+            init_src = meta.get("encoder_init_source") or "no_phase1_jepa"
+            print(f"[!] NOTICE: {parent_folder} trained without Phase 1 JEPA ({init_src}); rendering Phase 2 only.")
+            return None
+        if loaded_flag is True and recorded_path and os.path.exists(recorded_path):
+            return recorded_path
+
+    if trial_base in {"baseline", "Control_Optimal"}:
+        fallback_p1 = os.path.join("weights", model_name, dataset, "baseline_seed42", f"jepa_context_encoder_{backbone}.pt")
+        if os.path.exists(fallback_p1):
+            return fallback_p1
+        print(f"[!] NOTICE: No Phase 1 weights found for {parent_folder}; rendering Phase 2 only.")
+        return None
+
+    print(f"[!] NOTICE: No Phase 1 weights found for {parent_folder}; rendering Phase 2 only (skipping baseline fallback).")
+    return None
+
+
 # ====================================================================================
 # --- PART 1: METRIC AGGREGATION & STATISTICAL PLOTTING ---
 # ====================================================================================
@@ -116,10 +208,12 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
     if primary_baselines:
         plt.figure(figsize=(9, 6))
         trajectory_records = []
-        for backbone, phases in primary_baselines.items():
+        for backbone in sorted(primary_baselines.keys()):
+            phases = primary_baselines[backbone]
             for phase in ["baseline", "hero", "microtune"]:
                 if phase in phases:
-                    for _, metrics in phases[phase].items():
+                    for seed in sort_seed_keys(phases[phase].keys()):
+                        metrics = phases[phase][seed]
                         val_metric = metrics.get("val_mIoU")
                         plot_val = (
                             float(val_metric)
@@ -154,7 +248,7 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
 
     if ablation_stats:
         ablation_records = []
-        custom_refs_used = set()
+        custom_ref_symbols = {}
         for trial, stats_data in ablation_stats.items():
             if stats_data.get("skipped_reason") or stats_data.get("mean_mIoU") is None:
                 continue
@@ -164,8 +258,15 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
                 stats_data.get("is_statistically_significant")
             )
             if ref_var and ref_var != "Control_Optimal":
-                stars = f"{stars}†"
-                custom_refs_used.add(ref_var)
+                if ref_var not in custom_ref_symbols:
+                    idx = len(custom_ref_symbols)
+                    marker = (
+                        REF_FOOTNOTE_MARKERS[idx]
+                        if idx < len(REF_FOOTNOTE_MARKERS)
+                        else f"[{idx + 1}]"
+                    )
+                    custom_ref_symbols[ref_var] = marker
+                stars = f"{stars}{custom_ref_symbols[ref_var]}"
 
             ablation_records.append({
                 "Variant": trial.replace("Ablation_", "").replace("_", " "),
@@ -176,14 +277,14 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
 
         df_abl = pd.DataFrame(ablation_records)
         if not df_abl.empty:
-            fig = plt.figure(figsize=(max(10, 0.9 * len(df_abl)), 6.8))
+            fig = plt.figure(figsize=(max(10, 0.9 * len(df_abl)), 7.0))
             ax = sns.barplot(x='Variant', y='Mean mIoU', hue='Variant', data=df_abl, palette='mako', legend=False)
             ax.errorbar(
                 x=range(len(df_abl)), y=df_abl['Mean mIoU'], yerr=df_abl['Std Dev'],
                 fmt='none', c='black', capsize=5, elinewidth=1.5
             )
             ax.set_title("Ablation Study Results (Multi-Seed, Unbiased Std, BH-FDR Sig.)", fontweight='bold')
-            ymax = max(0.1, float((df_abl['Mean mIoU'] + df_abl['Std Dev']).max()) * 1.22)
+            ymax = max(0.1, float((df_abl['Mean mIoU'] + df_abl['Std Dev']).max()) * 1.24)
             ax.set_ylim(0, ymax)
             ax.set_ylabel("Mean mIoU (Blind Test TTA)")
             plt.xticks(rotation=25, ha='right')
@@ -195,11 +296,14 @@ def generate_metric_visualizations(primary_baselines: dict, ablation_stats: dict
                     ha='center', va='bottom', fontsize=8.5, xytext=(0, 6), textcoords='offset points'
                 )
 
-            if custom_refs_used:
-                ref_names = ", ".join(sorted(r.replace("Ablation_", "") for r in custom_refs_used))
+            if custom_ref_symbols:
+                footnote_parts = [
+                    f"{sym} vs. {ref.replace('Ablation_', '').replace('_', ' ')}"
+                    for ref, sym in custom_ref_symbols.items()
+                ]
                 fig.text(
                     0.5, 0.01,
-                    f"† Evaluated against unconfounded reference ({ref_names}) rather than Control Optimal.",
+                    "Unconfounded reference controls (instead of Control Optimal): " + "  |  ".join(footnote_parts),
                     ha='center', fontsize=9, style='italic'
                 )
                 plt.tight_layout(rect=[0, 0.04, 1, 1])
@@ -396,16 +500,16 @@ def main():
     # ---------------------------------------------------------
     # STAGE 1: METRICS & STATISTICAL ANALYSIS
     # ---------------------------------------------------------
-    primary_baselines, ablation_trials = {}, {}
+    primary_baselines, ablation_trials, control_trajectories = {}, {}, {}
     ablation_backbones_seen = set()
 
-    run_folder_pattern = re.compile(r"^(.+?)_(baseline|Control_Optimal|Ablation_.+|LoRA_.+)_seed(\d+)$")
+    run_folder_pattern = re.compile(r"^(.+?)_(baseline|Control_.+|Ablation_.+|LoRA_.+)_seed(\d+)$")
     json_files = sorted(glob.glob(os.path.join(base_dir, "*", "*", "results.json")))
 
     for json_path in json_files:
         parts = json_path.split(os.sep)
         isolated_backbone = parts[-3]
-        with open(json_path, 'r') as f:
+        with open(json_path, 'r', encoding='utf-8') as f:
             try:
                 data = json.load(f)
             except json.JSONDecodeError:
@@ -419,18 +523,28 @@ def main():
         val_score = data.get("val_mIoU_checkpoint", None)
         t_loss = data.get("final_train_loss", "N/A")
         v_loss = data.get("final_val_loss", "N/A")
-        record = {"mIoU": score, "val_mIoU": val_score, "train_loss": t_loss, "val_loss": v_loss}
+        record = {
+            "mIoU": score,
+            "val_mIoU": val_score,
+            "train_loss": t_loss,
+            "val_loss": v_loss,
+            "encoder_init_source": data.get("encoder_init_source", None),
+            "phase1_weights_loaded": data.get("phase1_weights_loaded", None),
+        }
 
         match = run_folder_pattern.match(isolated_backbone)
         if match:
             backbone, trial_base_name, seed = match.groups()
             if trial_base_name == "baseline":
                 primary_baselines.setdefault(backbone, {}).setdefault(phase, {})[seed] = record
-            elif phase == "microtune":
+            else:
                 if args.ablation_backbone and backbone != args.ablation_backbone:
                     continue
-                ablation_backbones_seen.add(backbone)
-                ablation_trials.setdefault(trial_base_name, {})[seed] = record
+                if trial_base_name.startswith("Control_") and trial_base_name != "Control_Optimal":
+                    control_trajectories.setdefault(f"{backbone}_{trial_base_name}", {}).setdefault(phase, {})[seed] = record
+                if phase == "microtune":
+                    ablation_backbones_seen.add(backbone)
+                    ablation_trials.setdefault(trial_base_name, {})[seed] = record
         else:
             primary_baselines.setdefault(isolated_backbone, {}).setdefault(phase, {})["42"] = record
 
@@ -452,7 +566,7 @@ def main():
     skip_path = os.path.join(base_dir, "skipped_ablations.json")
     if os.path.exists(skip_path):
         try:
-            with open(skip_path, "r") as f:
+            with open(skip_path, "r", encoding="utf-8") as f:
                 skipped_ablations = json.load(f)
         except json.JSONDecodeError:
             skipped_ablations = {}
@@ -470,7 +584,7 @@ def main():
     if control_key in ablation_trials:
         ablation_trials = {
             control_key: ablation_trials[control_key],
-            **{k: v for k, v in ablation_trials.items() if k != control_key}
+            **{k: v for k, v in sorted(ablation_trials.items()) if k != control_key}
         }
 
     analysis_payload = {
@@ -481,40 +595,38 @@ def main():
             "std_ddof": 1
         },
         "primary_baselines": {},
+        "control_trajectories": {},
         "ablation_statistics": {}
     }
 
-    for bb, phases in primary_baselines.items():
+    for bb in sorted(primary_baselines.keys()):
+        phases = primary_baselines[bb]
         analysis_payload["primary_baselines"][bb] = {}
-        for phase, seed_data in phases.items():
-            scores = [m["mIoU"] for m in seed_data.values()]
-            val_scores = [
-                m["val_mIoU"] for m in seed_data.values()
-                if isinstance(m["val_mIoU"], (int, float)) and m["val_mIoU"] >= 0.0
-            ]
-            raw_t_loss = [m["train_loss"] for m in seed_data.values() if isinstance(m["train_loss"], (int, float))]
-            raw_v_loss = [m["val_loss"] for m in seed_data.values() if isinstance(m["val_loss"], (int, float))]
-            analysis_payload["primary_baselines"][bb][phase] = {
-                "mean_mIoU": round(float(np.mean(scores)), 4),
-                "std_dev": round(sample_std(scores), 4),
-                "mean_val_mIoU": round(float(np.mean(val_scores)), 4) if val_scores else None,
-                "mean_train_loss": round(float(np.mean(raw_t_loss)), 4) if raw_t_loss else None,
-                "mean_val_loss": round(float(np.mean(raw_v_loss)), 4) if raw_v_loss else None,
-                "raw_scores": scores
-            }
+        for phase in ["baseline", "hero", "microtune"]:
+            if phase in phases:
+                analysis_payload["primary_baselines"][bb][phase] = summarize_phase_seed_map(phases[phase])
+
+    for ctrl_name in sorted(control_trajectories.keys()):
+        phases = control_trajectories[ctrl_name]
+        analysis_payload["control_trajectories"][ctrl_name] = {}
+        for phase in ["baseline", "hero", "microtune"]:
+            if phase in phases:
+                analysis_payload["control_trajectories"][ctrl_name][phase] = summarize_phase_seed_map(phases[phase])
 
     control_seed_map = ablation_trials.get(control_key, {})
-    control_scores = [m["mIoU"] for m in control_seed_map.values()]
+    control_scores = [control_seed_map[s]["mIoU"] for s in sort_seed_keys(control_seed_map.keys())]
 
     raw_p_values = []
     trial_order = []
 
     for trial_name, seed_data in ablation_trials.items():
-        scores = [m["mIoU"] for m in seed_data.values()]
-        raw_t_loss = [m["train_loss"] for m in seed_data.values() if isinstance(m["train_loss"], (int, float))]
-        raw_v_loss = [m["val_loss"] for m in seed_data.values() if isinstance(m["val_loss"], (int, float))]
+        ordered_seeds = sort_seed_keys(seed_data.keys())
+        scores = [seed_data[s]["mIoU"] for s in ordered_seeds]
+        raw_t_loss = [seed_data[s]["train_loss"] for s in ordered_seeds if isinstance(seed_data[s]["train_loss"], (int, float))]
+        raw_v_loss = [seed_data[s]["val_loss"] for s in ordered_seeds if isinstance(seed_data[s]["val_loss"], (int, float))]
         stat_entry = {
             "seeds_evaluated": len(scores),
+            "seeds": [int(s) if str(s).isdigit() else s for s in ordered_seeds],
             "raw_scores": scores,
             "mean_mIoU": round(float(np.mean(scores)), 4),
             "std_dev": round(sample_std(scores), 4),
@@ -525,6 +637,7 @@ def main():
         if trial_name == control_key:
             stat_entry["reference_variant"] = control_key
             stat_entry["test_type"] = "Reference"
+            stat_entry["p_value_raw"] = "Reference"
             stat_entry["p_value_vs_control"] = "Reference"
             stat_entry["is_statistically_significant"] = "Reference"
         else:
@@ -532,10 +645,10 @@ def main():
             custom_ref = CUSTOM_CONTROL_PAIRS.get(trial_name)
             ref_key = custom_ref if (custom_ref and custom_ref in ablation_trials) else control_key
             ref_seed_map = ablation_trials.get(ref_key, {})
-            ref_scores = [m["mIoU"] for m in ref_seed_map.values()]
+            ref_scores = [ref_seed_map[s]["mIoU"] for s in sort_seed_keys(ref_seed_map.keys())]
             stat_entry["reference_variant"] = ref_key
 
-            common_seeds = sorted(set(ref_seed_map.keys()) & set(seed_data.keys()))
+            common_seeds = sort_seed_keys(set(ref_seed_map.keys()) & set(seed_data.keys()))
             if len(common_seeds) > 1:
                 c_vals = np.array([ref_seed_map[s]["mIoU"] for s in common_seeds], dtype=np.float64)
                 t_vals = np.array([seed_data[s]["mIoU"] for s in common_seeds], dtype=np.float64)
@@ -544,8 +657,15 @@ def main():
                 std_diff = float(np.std(diffs, ddof=1))
                 se_diff = std_diff / math.sqrt(len(diffs))
                 t_crit = float(stats.t.ppf(0.975, df=len(diffs) - 1))
+                cohens_dz = (mean_diff / std_diff) if std_diff > 0.0 else 0.0
 
-                _, p_value = stats.ttest_rel(c_vals, t_vals)
+                # Order (t_vals, c_vals) so t_stat sign matches paired_mean_diff = t_vals - c_vals
+                t_stat, p_value = stats.ttest_rel(t_vals, c_vals)
+                if math.isnan(p_value):
+                    p_value = 1.0
+                if math.isnan(t_stat):
+                    t_stat = 0.0
+
                 stat_entry["test_type"] = "paired_t"
                 stat_entry["paired_seeds_tested"] = len(common_seeds)
                 stat_entry["paired_mean_diff"] = round(mean_diff, 4)
@@ -553,19 +673,27 @@ def main():
                     round(mean_diff - t_crit * se_diff, 4),
                     round(mean_diff + t_crit * se_diff, 4)
                 ]
+                stat_entry["t_statistic"] = round(float(t_stat), 4)
+                stat_entry["cohens_dz"] = round(float(cohens_dz), 4)
+                stat_entry["p_value_raw"] = round(float(p_value), 6)
                 if len(common_seeds) != len(scores) or len(common_seeds) != len(ref_scores):
                     print(f"[!] WARNING: Seed count mismatch for {trial_name} vs {ref_key} "
                           f"(paired={len(common_seeds)}, trial={len(scores)}, ref={len(ref_scores)}).")
             elif len(ref_scores) > 1 and len(scores) > 1:
-                _, p_value = stats.ttest_ind(ref_scores, scores, equal_var=False)
+                t_stat, p_value = stats.ttest_ind(scores, ref_scores, equal_var=False)
+                if math.isnan(p_value):
+                    p_value = 1.0
+                if math.isnan(t_stat):
+                    t_stat = 0.0
                 stat_entry["test_type"] = "welch_t"
+                stat_entry["t_statistic"] = round(float(t_stat), 4)
+                stat_entry["p_value_raw"] = round(float(p_value), 6)
             else:
                 p_value = None
                 stat_entry["test_type"] = "none"
+                stat_entry["p_value_raw"] = "Insufficient Data"
 
             if p_value is not None:
-                if math.isnan(p_value):
-                    p_value = 1.0
                 raw_p_values.append(float(p_value))
                 trial_order.append(trial_name)
             else:
@@ -593,12 +721,14 @@ def main():
         if skipped_trial not in analysis_payload["ablation_statistics"]:
             analysis_payload["ablation_statistics"][skipped_trial] = {
                 "seeds_evaluated": 0,
+                "seeds": [],
                 "raw_scores": [],
                 "mean_mIoU": None,
                 "std_dev": None,
                 "skipped_reason": meta.get("skipped_reason", "skipped") if isinstance(meta, dict) else "skipped",
                 "reference_variant": None,
                 "test_type": "skipped",
+                "p_value_raw": None,
                 "p_value_vs_control": None,
                 "is_statistically_significant": None
             }
@@ -626,24 +756,46 @@ def main():
         print("-" * 98)
     print("* Microtune Reported mIoU reflects Blind Test TTA (test.csv); Baseline/Hero reflect Val Base (val.csv).")
 
+    if analysis_payload["control_trajectories"]:
+        print("\n[ NON-JEPA / EXTERNAL CONTROL TRAJECTORIES (Multi-Seed, Unbiased Sample Std, ddof=1) ]")
+        print(f"{'Control Run':<35} | {'Phase':<11} | {'Reported mIoU ± Std':<19} | {'Val mIoU':<10} | {'Train Loss':<10} | {'Val Loss':<10}")
+        print("-" * 112)
+        for ctrl_name in sorted(analysis_payload["control_trajectories"].keys()):
+            for phase in ["baseline", "hero", "microtune"]:
+                if phase in analysis_payload["control_trajectories"][ctrl_name]:
+                    d = analysis_payload["control_trajectories"][ctrl_name][phase]
+                    phase_label = "Microtune*" if phase == "microtune" else phase.capitalize()
+                    mu_sigma = f"{d['mean_mIoU']:.4f} ± {d['std_dev']:.4f}"
+                    v_miou = f"{d['mean_val_mIoU']:.4f}" if d['mean_val_mIoU'] is not None else "N/A"
+                    t_loss = f"{d['mean_train_loss']:.4f}" if d['mean_train_loss'] is not None else "N/A"
+                    v_loss = f"{d['mean_val_loss']:.4f}" if d['mean_val_loss'] is not None else "N/A"
+                    print(f"{ctrl_name:<35} | {phase_label:<11} | {mu_sigma:<19} | {v_miou:<10} | {t_loss:<10} | {v_loss:<10}")
+            print("-" * 112)
+
     print(f"\n[ ABLATION MATRIX STATISTICS (Target: {ablation_backbone_detected} | N={len(control_scores)} Seeds, Paired-t + BH-FDR) ]")
-    print(f"{'Ablation Variant':<30} | {'Mean ± Std':<17} | {'Δ (95% CI)':<21} | {'p-val (FDR)':<11} | {'Sig'}")
-    print("-" * 108)
+    print(f"{'Ablation Variant':<30} | {'Mean ± Std':<17} | {'Δ (95% CI)':<21} | {'p-raw':<8} | {'p-FDR':<7} | {'dz':<6} | {'Sig'}")
+    print("-" * 124)
     for trial, s_data in analysis_payload["ablation_statistics"].items():
         if s_data.get("skipped_reason"):
-            print(f"{trial:<30} | {'SKIPPED':<17} | {'---':<21} | {'---':<11} | {s_data['skipped_reason']}")
+            print(f"{trial:<30} | {'SKIPPED':<17} | {'---':<21} | {'---':<8} | {'---':<7} | {'---':<6} | {s_data['skipped_reason']}")
         elif trial == control_key:
             mu_sigma = f"{s_data['mean_mIoU']:.4f} ± {s_data['std_dev']:.4f}"
-            print(f"{trial:<30} | {mu_sigma:<17} | {'Reference':<21} | {'---':<11} | Ref")
+            print(f"{trial:<30} | {mu_sigma:<17} | {'Reference':<21} | {'---':<8} | {'---':<7} | {'---':<6} | Ref")
         else:
             mu_sigma = f"{s_data['mean_mIoU']:.4f} ± {s_data['std_dev']:.4f}"
             ci = s_data.get("paired_ci_95")
             diff_str = f"{s_data['paired_mean_diff']:+.4f} [{ci[0]:+.3f},{ci[1]:+.3f}]" if ci else "N/A"
-            stars = significance_stars(s_data.get("p_value_vs_control"), s_data.get("is_statistically_significant"))
+            p_raw_val = s_data.get("p_value_raw")
+            p_raw_str = f"{p_raw_val:.5f}" if isinstance(p_raw_val, (int, float)) else str(p_raw_val)
+            p_fdr_val = s_data.get("p_value_vs_control")
+            p_fdr_str = f"{p_fdr_val:.4f}" if isinstance(p_fdr_val, (int, float)) else str(p_fdr_val)
+            dz_val = s_data.get("cohens_dz")
+            dz_str = f"{dz_val:+.2f}" if isinstance(dz_val, (int, float)) else "---"
+            stars = significance_stars(p_fdr_val, s_data.get("is_statistically_significant"))
             ref_var = s_data.get("reference_variant", control_key)
             ref_note = f" (vs {ref_var.replace('Ablation_', '')})" if ref_var != control_key else ""
             sig_str = f"{s_data.get('is_statistically_significant')} {stars}{ref_note}".strip()
-            print(f"{trial:<30} | {mu_sigma:<17} | {diff_str:<21} | {str(s_data.get('p_value_vs_control')):<11} | {sig_str}")
+            print(f"{trial:<30} | {mu_sigma:<17} | {diff_str:<21} | {p_raw_str:<8} | {p_fdr_str:<7} | {dz_str:<6} | {sig_str}")
 
     # ---------------------------------------------------------
     # STAGE 2: LATENT SPACE EMBEDDING RENDERER
@@ -662,7 +814,7 @@ def main():
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     splits_root = os.path.join("data", "splits")
     try:
-        with open(os.path.join(splits_root, args.dataset, "classes.txt"), "r") as f:
+        with open(os.path.join(splits_root, args.dataset, "classes.txt"), "r", encoding="utf-8") as f:
             class_names = [line.strip() for line in f if line.strip()]
             NUM_CLASSES = len(class_names)
     except FileNotFoundError:
@@ -716,18 +868,15 @@ def main():
             trial_base = "baseline"
             trial_name = "baseline"
 
-        p1_weights = os.path.join("weights", args.model, args.dataset, trial_name, f"jepa_context_encoder_{backbone}.pt")
-        if not os.path.exists(p1_weights):
-            if trial_base in {"baseline", "Control_Optimal"}:
-                fallback_p1 = os.path.join("weights", args.model, args.dataset, "baseline_seed42", f"jepa_context_encoder_{backbone}.pt")
-                if os.path.exists(fallback_p1):
-                    p1_weights = fallback_p1
-                else:
-                    print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only.")
-                    p1_weights = None
-            else:
-                print(f"[!] NOTICE: No Phase 1 weights found for {parent_backbone_folder}; rendering Phase 2 only (skipping baseline fallback).")
-                p1_weights = None
+        p1_weights = resolve_phase1_weights_for_run(
+            model_name=args.model,
+            dataset=args.dataset,
+            parent_folder=parent_backbone_folder,
+            backbone=backbone,
+            trial_base=trial_base,
+            trial_name=trial_name,
+            p2_weights_path=wf
+        )
         runs_to_process.append((p1_weights, wf, backbone, parent_backbone_folder, run_name))
 
     for p1_weights, p2_weights, backbone, folder_tag, run_name in runs_to_process:
