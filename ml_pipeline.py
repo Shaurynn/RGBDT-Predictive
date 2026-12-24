@@ -39,6 +39,7 @@ PHASE2_ONLY_KEYS = (
     "dynamic_lora_rank",
     "adaptive_llrd_decay",
     "enable_boundary_loss",
+    "encoder_weights",
 )
 
 KNOWN_ABLATION_KEYS = frozenset(PHASE1_KEYS) | frozenset(PHASE2_ONLY_KEYS)
@@ -139,10 +140,13 @@ def write_trial_configuration(base_config: dict, out_dir: str, backbone_name: st
     config['phase1_pretraining']['backbone'] = backbone_name
     config['phase2_downstream']['backbone'] = backbone_name
 
-    config['phase1_pretraining']['ablations'] = dict(normalized_ablation)
+    # Exclude Phase-2-only encoder_weights override from Phase 1 config block
+    phase1_ablations = {k: v for k, v in normalized_ablation.items() if k != "encoder_weights"}
+    config['phase1_pretraining']['ablations'] = phase1_ablations
     config['phase2_downstream']['ablations'] = dict(normalized_ablation)
     config['phase2_downstream']['use_lora'] = bool(normalized_ablation.get('use_lora', False))
     config['phase2_downstream']['llrd_decay'] = float(normalized_ablation.get('llrd_decay', 0.85))
+    config['phase2_downstream']['encoder_weights'] = normalized_ablation.get('encoder_weights', None)
 
     config['phase2_downstream'].setdefault('lora', {})
     if "lora_r" in normalized_ablation:
@@ -198,7 +202,13 @@ def get_completed_downstream_phases(dataset_name: str, backbone_name: str,
     if not os.path.exists(model_dir):
         return 0
     runs = sorted(glob.glob(os.path.join(model_dir, "*_*")))
-    return sum(1 for run in runs if os.path.exists(os.path.join(run, "results.json")))
+    completed = set()
+    for run in runs:
+        if os.path.exists(os.path.join(run, "results.json")):
+            phase_tag = os.path.basename(run).split("_")[-1].lower()
+            if phase_tag in EXPECTED_DOWNSTREAM_PHASES:
+                completed.add(phase_tag)
+    return len(completed)
 
 
 def is_phase1_equivalent(ablation_state: dict, reference_state: dict) -> bool:
@@ -246,6 +256,51 @@ def reuse_phase1_foundation_if_compatible(model_name: str, dataset_name: str, ba
         return True
 
     return False
+
+
+def assert_no_phase1_weights_present(model_name: str, dataset_name: str, backbone: str,
+                                     trial_name: str) -> None:
+    """
+    Hard isolation guard for No-JEPA external controls: fails loudly if a Phase 1 JEPA
+    encoder checkpoint exists under the control trial namespace.
+    """
+    jepa_enc_path = os.path.join(
+        "weights", model_name, dataset_name, trial_name, f"jepa_context_encoder_{backbone}.pt"
+    )
+    if os.path.exists(jepa_enc_path):
+        raise RuntimeError(
+            f"[-] CRITICAL: Unexpected Phase 1 JEPA weights found at '{jepa_enc_path}'. "
+            f"Aborting to protect No-JEPA control isolation for {trial_name}."
+        )
+
+
+def verify_baseline_init_provenance(model_name: str, dataset_name: str, backbone: str,
+                                    trial_name: str, expected_init_source: str) -> None:
+    """
+    Audits Baseline results.json for external controls to confirm Phase 1 JEPA weights
+    were NOT loaded and the intended encoder initialization source was applied.
+    """
+    run_dir = os.path.join("results", model_name, dataset_name, f"{backbone}_{trial_name}")
+    matches = sorted(glob.glob(os.path.join(run_dir, "*_Baseline", "results.json")))
+    if not matches:
+        raise FileNotFoundError(f"[-] CRITICAL: Baseline results.json missing under {run_dir}")
+
+    with open(matches[-1], "r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    loaded = payload.get("phase1_weights_loaded")
+    init_source = payload.get("encoder_init_source")
+    if loaded is not False or init_source != expected_init_source:
+        raise RuntimeError(
+            f"[-] CRITICAL: Initialization provenance mismatch for {backbone}_{trial_name}: "
+            f"phase1_weights_loaded={loaded}, encoder_init_source={init_source} "
+            f"(expected False and '{expected_init_source}')."
+        )
+    print(
+        f"[+] Control Init Verified ({backbone}_{trial_name}): "
+        f"phase1_weights_loaded={loaded} | encoder_init_source={init_source}",
+        flush=True
+    )
 
 
 def clear_skipped_ablations_for_backbone(model_name: str, dataset_name: str, backbone: str) -> None:
@@ -402,7 +457,8 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
         "adaptive_llrd_decay": True,
         "enable_scse": True,
         "enable_modality_dropout": True,
-        "enable_boundary_loss": True
+        "enable_boundary_loss": True,
+        "encoder_weights": None,
     }
 
     ablation_matrix = {
@@ -422,6 +478,12 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
     v3_isolation_matrix = {
         "Ablation_WithLoRA": {**control_optimal, "use_lora": True},
         "Ablation_NoLLRD": {**control_optimal, "llrd_decay": 1.0, "adaptive_llrd_decay": False},
+        "Ablation_NoKD_NoLLRD": {
+            **control_optimal,
+            "enable_kd": False,
+            "llrd_decay": 1.0,
+            "adaptive_llrd_decay": False,
+        },
         "Ablation_WithLoRA_NoLLRD": {**control_optimal, "use_lora": True, "llrd_decay": 1.0, "adaptive_llrd_decay": False},
         # True end-to-end V1 baseline (disables all V2/V3 Phase 1 and Phase 2 additions)
         "Ablation_Vanilla_V1": {
@@ -445,6 +507,23 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
         "LoRA_Rank_32": {**control_optimal, "use_lora": True, "lora_r": 32, "dynamic_lora_rank": False},
         "Ablation_NoDynamicLoRA": {**control_optimal, "use_lora": True, "dynamic_lora_rank": False},
         "Ablation_NoAdaptiveLLRD": {**control_optimal, "adaptive_llrd_decay": False}
+    }
+
+    # Control Plane separated from Model Plane: non-JEPA external pretraining controls
+    # matched to the unconfounded peak JEPA configuration (NoKD + NoLLRD).
+    external_control_matrix = {
+        "Control_NoJEPA_ImageNet": {
+            "ablation_state": {
+                **control_optimal,
+                "enable_kd": False,
+                "llrd_decay": 1.0,
+                "adaptive_llrd_decay": False,
+                "use_lora": False,
+                "encoder_weights": "imagenet",
+            },
+            "skip_phase1_jepa": True,
+            "expected_encoder_init_source": "pretrained_imagenet",
+        }
     }
 
     print(f"[*] Initiating {model_name} MLOps Orchestration Pipeline for Dataset: {dataset_name}")
@@ -547,6 +626,12 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
         print("=" * 70)
 
         for trial_base_name, ablation_state in v3_isolation_matrix.items():
+            if trial_base_name == "Ablation_NoKD_NoLLRD" and optimal_backbone == teacher_bb:
+                reason = f"identical_to_Ablation_NoLLRD_on_{teacher_bb} (self_distillation inactive)"
+                print(f"[>>] Skipping {trial_base_name}: {reason}.")
+                record_skipped_ablation(model_name, dataset_name, trial_base_name, optimal_backbone, reason)
+                continue
+
             if optimal_backbone not in {'mit_b3', 'mit_b4', 'mit_b5'} and trial_base_name in {
                 "Ablation_NoDynamicLoRA", "Ablation_NoAdaptiveLLRD"
             }:
@@ -593,6 +678,63 @@ def run_pipeline(dataset_name: str, backbones: list, model_name: str = "TMLPN_Do
                             seed=seed,
                             timeout=step_timeout
                         )
+
+        # --- PART 4: NON-JEPA EXTERNAL PRETRAINING CONTROLS ---
+        print("\n" + "=" * 70)
+        print(f"⚙️ INITIATING PART 4: NON-JEPA EXTERNAL CONTROLS (Target: {optimal_backbone} | N={len(academic_seeds)})")
+        print("=" * 70)
+
+        for trial_base_name, ctrl_spec in external_control_matrix.items():
+            ablation_state = ctrl_spec["ablation_state"]
+            skip_phase1_jepa = bool(ctrl_spec.get("skip_phase1_jepa", True))
+            expected_init_source = ctrl_spec.get("expected_encoder_init_source")
+
+            for seed in academic_seeds:
+                trial_name = f"{trial_base_name}_seed{seed}"
+                trial_cfg = write_trial_configuration(
+                    base_config, trial_cfg_dir, optimal_backbone, ablation_state,
+                    trial_name=trial_name, seed=seed, model_name=model_name
+                )
+
+                if skip_phase1_jepa:
+                    # Never invoke pretrain_jepa.py or Phase 1 weight reuse for No-JEPA controls
+                    assert_no_phase1_weights_present(model_name, dataset_name, optimal_backbone, trial_name)
+                else:
+                    reused = reuse_phase1_foundation_if_compatible(
+                        model_name, dataset_name, optimal_backbone, seed,
+                        trial_name, ablation_state, control_optimal
+                    )
+                    if not reused:
+                        execute_command(
+                            ["uv", "run", "pretrain_jepa.py", "--config", trial_cfg],
+                            f"Control Phase 1: {trial_name}",
+                            seed=seed,
+                            timeout=step_timeout
+                        )
+
+                completed_phases = get_completed_downstream_phases(
+                    dataset_name, optimal_backbone, trial_name=trial_name, model_name=model_name
+                )
+                remaining_calls = max(0, num_phases - completed_phases)
+                if remaining_calls == 0:
+                    print(f"[>>] Control Phase 2 completed for {trial_name}. Skipping.")
+                    if expected_init_source:
+                        verify_baseline_init_provenance(
+                            model_name, dataset_name, optimal_backbone, trial_name, expected_init_source
+                        )
+                else:
+                    for i in range(remaining_calls):
+                        current_phase_index = completed_phases + i + 1
+                        execute_command(
+                            ["uv", "run", "train_downstream.py", "--config", trial_cfg],
+                            f"Control Phase 2 Call [{current_phase_index}/{num_phases}] ({trial_name})",
+                            seed=seed,
+                            timeout=step_timeout
+                        )
+                        if current_phase_index == 1 and expected_init_source:
+                            verify_baseline_init_provenance(
+                                model_name, dataset_name, optimal_backbone, trial_name, expected_init_source
+                            )
 
         print("\n[+] SUCCESS: Entire execution matrix completed.")
 
