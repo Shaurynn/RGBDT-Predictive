@@ -160,7 +160,6 @@ def resolve_phase1_weights_for_run(model_name: str, dataset: str, parent_folder:
     if os.path.exists(p1_weights):
         return p1_weights
 
-    # Inspect run and baseline provenance before applying any fallback
     run_dir = os.path.dirname(p2_weights_path)
     parent_dir = os.path.dirname(run_dir)
     candidate_jsons = [os.path.join(run_dir, "results.json")]
@@ -592,7 +591,8 @@ def main():
             "model": args.model,
             "dataset": args.dataset,
             "ablation_backbone": ablation_backbone_detected,
-            "std_ddof": 1
+            "std_ddof": 1,
+            "bh_fdr_families": {}
         },
         "primary_baselines": {},
         "control_trajectories": {},
@@ -618,29 +618,53 @@ def main():
 
     raw_p_values = []
     trial_order = []
+    family_p_values = {}
+    family_trial_order = {}
 
     for trial_name, seed_data in ablation_trials.items():
         ordered_seeds = sort_seed_keys(seed_data.keys())
         scores = [seed_data[s]["mIoU"] for s in ordered_seeds]
+        val_scores = [
+            seed_data[s]["val_mIoU"] for s in ordered_seeds
+            if isinstance(seed_data[s]["val_mIoU"], (int, float)) and seed_data[s]["val_mIoU"] >= 0.0
+        ]
         raw_t_loss = [seed_data[s]["train_loss"] for s in ordered_seeds if isinstance(seed_data[s]["train_loss"], (int, float))]
         raw_v_loss = [seed_data[s]["val_loss"] for s in ordered_seeds if isinstance(seed_data[s]["val_loss"], (int, float))]
+
+        mean_test = float(np.mean(scores))
+        mean_val = float(np.mean(val_scores)) if val_scores else None
+        test_val_gap = round(mean_test - mean_val, 4) if mean_val is not None else None
+
         stat_entry = {
             "seeds_evaluated": len(scores),
             "seeds": [int(s) if str(s).isdigit() else s for s in ordered_seeds],
             "raw_scores": scores,
-            "mean_mIoU": round(float(np.mean(scores)), 4),
+            "mean_mIoU": round(mean_test, 4),
             "std_dev": round(sample_std(scores), 4),
+            "mean_val_mIoU": round(mean_val, 4) if mean_val is not None else None,
+            "test_val_gap": test_val_gap,
             "mean_train_loss": round(float(np.mean(raw_t_loss)), 4) if raw_t_loss else None,
             "mean_val_loss": round(float(np.mean(raw_v_loss)), 4) if raw_v_loss else None
         }
 
         if trial_name == control_key:
+            stat_entry["bh_family"] = "Reference"
             stat_entry["reference_variant"] = control_key
             stat_entry["test_type"] = "Reference"
             stat_entry["p_value_raw"] = "Reference"
+            stat_entry["p_value_bh_pooled"] = "Reference"
             stat_entry["p_value_vs_control"] = "Reference"
             stat_entry["is_statistically_significant"] = "Reference"
+            stat_entry["p_value_bh_family"] = "Reference"
+            stat_entry["is_statistically_significant_family"] = "Reference"
         else:
+            bh_family = (
+                "external_pretraining_controls"
+                if trial_name.startswith("Control_")
+                else "internal_ablations"
+            )
+            stat_entry["bh_family"] = bh_family
+
             # Use dedicated unconfounded reference control when defined and available
             custom_ref = CUSTOM_CONTROL_PAIRS.get(trial_name)
             ref_key = custom_ref if (custom_ref and custom_ref in ablation_trials) else control_key
@@ -696,18 +720,36 @@ def main():
             if p_value is not None:
                 raw_p_values.append(float(p_value))
                 trial_order.append(trial_name)
+                family_p_values.setdefault(bh_family, []).append(float(p_value))
+                family_trial_order.setdefault(bh_family, []).append(trial_name)
             else:
+                stat_entry["p_value_bh_pooled"] = "Insufficient Data"
                 stat_entry["p_value_vs_control"] = "Insufficient Data"
                 stat_entry["is_statistically_significant"] = False
+                stat_entry["p_value_bh_family"] = "Insufficient Data"
+                stat_entry["is_statistically_significant_family"] = False
 
         analysis_payload["ablation_statistics"][trial_name] = stat_entry
 
-    # Apply Benjamini-Hochberg FDR strictly to executed non-degenerate trials
+    # 1. Pooled Benjamini-Hochberg FDR across all executed non-degenerate trials
     if raw_p_values:
         reject, pvals_corrected, _, _ = multipletests(raw_p_values, alpha=0.05, method='fdr_bh')
+        analysis_payload["metadata"]["bh_fdr_families"]["pooled"] = len(raw_p_values)
         for i, trial_name in enumerate(trial_order):
-            analysis_payload["ablation_statistics"][trial_name]["p_value_vs_control"] = round(float(pvals_corrected[i]), 4)
+            p_bh = round(float(pvals_corrected[i]), 4)
+            analysis_payload["ablation_statistics"][trial_name]["p_value_bh_pooled"] = p_bh
+            analysis_payload["ablation_statistics"][trial_name]["p_value_vs_control"] = p_bh
             analysis_payload["ablation_statistics"][trial_name]["is_statistically_significant"] = bool(reject[i])
+
+    # 2. Decoupled family-specific Benjamini-Hochberg FDR (external_pretraining_controls vs internal_ablations)
+    for fam_name, fam_pvals in family_p_values.items():
+        if not fam_pvals:
+            continue
+        fam_reject, fam_corrected, _, _ = multipletests(fam_pvals, alpha=0.05, method='fdr_bh')
+        analysis_payload["metadata"]["bh_fdr_families"][fam_name] = len(fam_pvals)
+        for i, trial_name in enumerate(family_trial_order[fam_name]):
+            analysis_payload["ablation_statistics"][trial_name]["p_value_bh_family"] = round(float(fam_corrected[i]), 4)
+            analysis_payload["ablation_statistics"][trial_name]["is_statistically_significant_family"] = bool(fam_reject[i])
 
     # Document skipped trials AFTER BH-FDR so they never dilute corrected p-values
     for skipped_trial, meta in skipped_ablations.items():
@@ -725,12 +767,18 @@ def main():
                 "raw_scores": [],
                 "mean_mIoU": None,
                 "std_dev": None,
+                "mean_val_mIoU": None,
+                "test_val_gap": None,
+                "bh_family": None,
                 "skipped_reason": meta.get("skipped_reason", "skipped") if isinstance(meta, dict) else "skipped",
                 "reference_variant": None,
                 "test_type": "skipped",
                 "p_value_raw": None,
+                "p_value_bh_pooled": None,
                 "p_value_vs_control": None,
-                "is_statistically_significant": None
+                "is_statistically_significant": None,
+                "p_value_bh_family": None,
+                "is_statistically_significant_family": None
             }
 
     atomic_json_save(analysis_payload, os.path.join(base_dir, "analysis.json"))
@@ -772,30 +820,34 @@ def main():
                     print(f"{ctrl_name:<35} | {phase_label:<11} | {mu_sigma:<19} | {v_miou:<10} | {t_loss:<10} | {v_loss:<10}")
             print("-" * 112)
 
-    print(f"\n[ ABLATION MATRIX STATISTICS (Target: {ablation_backbone_detected} | N={len(control_scores)} Seeds, Paired-t + BH-FDR) ]")
-    print(f"{'Ablation Variant':<30} | {'Mean ± Std':<17} | {'Δ (95% CI)':<21} | {'p-raw':<8} | {'p-FDR':<7} | {'dz':<6} | {'Sig'}")
-    print("-" * 124)
+    fam_meta = analysis_payload["metadata"]["bh_fdr_families"]
+    print(f"\n[ ABLATION MATRIX STATISTICS (Target: {ablation_backbone_detected} | N={len(control_scores)} Seeds | BH-FDR Families: {fam_meta}) ]")
+    print(f"{'Ablation Variant':<28} | {'Mean ± Std':<17} | {'Val':<6} | {'Δ (95% CI)':<21} | {'p-raw':<8} | {'p-Pool':<6} | {'p-Fam':<6} | {'dz':<6} | {'Sig (Pool/Fam)'}")
+    print("-" * 144)
     for trial, s_data in analysis_payload["ablation_statistics"].items():
         if s_data.get("skipped_reason"):
-            print(f"{trial:<30} | {'SKIPPED':<17} | {'---':<21} | {'---':<8} | {'---':<7} | {'---':<6} | {s_data['skipped_reason']}")
+            print(f"{trial:<28} | {'SKIPPED':<17} | {'---':<6} | {'---':<21} | {'---':<8} | {'---':<6} | {'---':<6} | {'---':<6} | {s_data['skipped_reason']}")
         elif trial == control_key:
             mu_sigma = f"{s_data['mean_mIoU']:.4f} ± {s_data['std_dev']:.4f}"
-            print(f"{trial:<30} | {mu_sigma:<17} | {'Reference':<21} | {'---':<8} | {'---':<7} | {'---':<6} | Ref")
+            v_str = f"{s_data['mean_val_mIoU']:.4f}" if isinstance(s_data.get("mean_val_mIoU"), (int, float)) else "N/A"
+            print(f"{trial:<28} | {mu_sigma:<17} | {v_str:<6} | {'Reference':<21} | {'---':<8} | {'---':<6} | {'---':<6} | {'---':<6} | Ref")
         else:
             mu_sigma = f"{s_data['mean_mIoU']:.4f} ± {s_data['std_dev']:.4f}"
+            v_str = f"{s_data['mean_val_mIoU']:.4f}" if isinstance(s_data.get("mean_val_mIoU"), (int, float)) else "N/A"
             ci = s_data.get("paired_ci_95")
             diff_str = f"{s_data['paired_mean_diff']:+.4f} [{ci[0]:+.3f},{ci[1]:+.3f}]" if ci else "N/A"
             p_raw_val = s_data.get("p_value_raw")
             p_raw_str = f"{p_raw_val:.5f}" if isinstance(p_raw_val, (int, float)) else str(p_raw_val)
-            p_fdr_val = s_data.get("p_value_vs_control")
-            p_fdr_str = f"{p_fdr_val:.4f}" if isinstance(p_fdr_val, (int, float)) else str(p_fdr_val)
+            p_pool_val = s_data.get("p_value_bh_pooled")
+            p_pool_str = f"{p_pool_val:.4f}" if isinstance(p_pool_val, (int, float)) else str(p_pool_val)
+            p_fam_val = s_data.get("p_value_bh_family")
+            p_fam_str = f"{p_fam_val:.4f}" if isinstance(p_fam_val, (int, float)) else str(p_fam_val)
             dz_val = s_data.get("cohens_dz")
             dz_str = f"{dz_val:+.2f}" if isinstance(dz_val, (int, float)) else "---"
-            stars = significance_stars(p_fdr_val, s_data.get("is_statistically_significant"))
             ref_var = s_data.get("reference_variant", control_key)
             ref_note = f" (vs {ref_var.replace('Ablation_', '')})" if ref_var != control_key else ""
-            sig_str = f"{s_data.get('is_statistically_significant')} {stars}{ref_note}".strip()
-            print(f"{trial:<30} | {mu_sigma:<17} | {diff_str:<21} | {p_raw_str:<8} | {p_fdr_str:<7} | {dz_str:<6} | {sig_str}")
+            sig_str = f"{s_data.get('is_statistically_significant')}/{s_data.get('is_statistically_significant_family')}{ref_note}"
+            print(f"{trial:<28} | {mu_sigma:<17} | {v_str:<6} | {diff_str:<21} | {p_raw_str:<8} | {p_pool_str:<6} | {p_fam_str:<6} | {dz_str:<6} | {sig_str}")
 
     # ---------------------------------------------------------
     # STAGE 2: LATENT SPACE EMBEDDING RENDERER

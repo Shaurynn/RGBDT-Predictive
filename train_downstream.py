@@ -72,6 +72,41 @@ def normalize_encoder_weights(value) -> Optional[str]:
     return str(value)
 
 
+def resolve_hpo_search_bounds(cfg_hpo: dict, enable_boundary_loss: bool) -> dict:
+    """
+    Validates and resolves HPO search bounds from config.
+    Defaults match legacy v3 bounds so existing configs remain bit-for-bit reproducible.
+    """
+    lr_min = float(cfg_hpo['lr_min'])
+    lr_max = float(cfg_hpo['lr_max'])
+    wd_min = float(cfg_hpo['wd_min'])
+    wd_max = float(cfg_hpo['wd_max'])
+    gamma_min = float(cfg_hpo.get('gamma_min', 1.0))
+    gamma_max = float(cfg_hpo.get('gamma_max', 2.5))
+    dice_min = float(cfg_hpo.get('dice_weight_min', 0.5))
+    dice_max = float(cfg_hpo.get('dice_weight_max', 2.0))
+    bnd_min = float(cfg_hpo.get('boundary_weight_min', 0.1)) if enable_boundary_loss else 0.0
+    bnd_max = float(cfg_hpo.get('boundary_weight_max', 1.0)) if enable_boundary_loss else 0.0
+
+    for name, lo, hi in (
+        ("lr", lr_min, lr_max),
+        ("weight_decay", wd_min, wd_max),
+        ("gamma", gamma_min, gamma_max),
+        ("dice_weight", dice_min, dice_max),
+        ("boundary_weight", bnd_min, bnd_max),
+    ):
+        if lo > hi:
+            raise ValueError(f"[-] CRITICAL: Invalid HPO bounds for '{name}': min ({lo}) > max ({hi}).")
+
+    return {
+        "lr": [lr_min, lr_max],
+        "weight_decay": [wd_min, wd_max],
+        "gamma": [gamma_min, gamma_max],
+        "dice_weight": [dice_min, dice_max],
+        "boundary_weight": [bnd_min, bnd_max],
+    }
+
+
 def load_phase1_encoder_weights(context_encoder: nn.Module, pt_weights_path: str, device: torch.device) -> None:
     """
     Loads Phase 1 MM-JEPA context_encoder weights into Phase 2 safely:
@@ -683,6 +718,19 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
                   device: torch.device, cfg_hpo: dict, accum_steps: int = 4, active_seed: int = 42,
                   enable_boundary_loss: bool = True, gdl_type: str = 'global_anchored',
                   teacher_model=None, enable_kd: bool = False, kd_weight: float = 0.25):
+    hpo_bounds = resolve_hpo_search_bounds(cfg_hpo, enable_boundary_loss=enable_boundary_loss)
+    lr_min, lr_max = hpo_bounds["lr"]
+    wd_min, wd_max = hpo_bounds["weight_decay"]
+    gamma_min, gamma_max = hpo_bounds["gamma"]
+    dice_min, dice_max = hpo_bounds["dice_weight"]
+    bnd_min, bnd_max = hpo_bounds["boundary_weight"]
+
+    print(
+        f"[*] HPO Search Bounds | lr=[{lr_min:.2e}, {lr_max:.2e}] | "
+        f"wd=[{wd_min:.2e}, {wd_max:.2e}] | gamma=[{gamma_min:.2f}, {gamma_max:.2f}] | "
+        f"dice=[{dice_min:.2f}, {dice_max:.2f}] | boundary=[{bnd_min:.2f}, {bnd_max:.2f}]"
+    )
+
     db_path = os.path.join(run_dir, "hpo_sweep.db")
     sampler = optuna.samplers.TPESampler(seed=active_seed)
     study = optuna.create_study(
@@ -726,11 +774,16 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
         for name, param in model.context_encoder.named_parameters():
             param.requires_grad = ('patch_embed1.proj' in name)
 
-        lr = trial.suggest_float("lr", cfg_hpo['lr_min'], cfg_hpo['lr_max'], log=True)
-        wd = trial.suggest_float("weight_decay", cfg_hpo['wd_min'], cfg_hpo['wd_max'], log=True)
-        gamma = trial.suggest_float("gamma", cfg_hpo.get('gamma_min', 1.0), cfg_hpo.get('gamma_max', 2.5))
-        dice = trial.suggest_float("dice_weight", 0.5, 2.0)
-        boundary_weight = trial.suggest_float("boundary_weight", 0.1, 1.0) if enable_boundary_loss else 0.0
+        lr = lr_min if lr_min == lr_max else trial.suggest_float("lr", lr_min, lr_max, log=True)
+        wd = wd_min if wd_min == wd_max else trial.suggest_float("weight_decay", wd_min, wd_max, log=True)
+        gamma = gamma_min if gamma_min == gamma_max else trial.suggest_float("gamma", gamma_min, gamma_max)
+        dice = dice_min if dice_min == dice_max else trial.suggest_float("dice_weight", dice_min, dice_max)
+        if not enable_boundary_loss:
+            boundary_weight = 0.0
+        elif bnd_min == bnd_max:
+            boundary_weight = bnd_min
+        else:
+            boundary_weight = trial.suggest_float("boundary_weight", bnd_min, bnd_max)
 
         optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=lr, weight_decay=wd)
 
@@ -823,11 +876,24 @@ def run_hpo_phase(run_dir: str, inherit_weights, ModelClass, model_kwargs: dict,
 
     final_completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None]
     if final_completed:
-        atomic_json_save(study.best_params, os.path.join(run_dir, "best_params.json"))
-        return study.best_value
+        resolved_best = dict(study.best_params)
+        if lr_min == lr_max:
+            resolved_best["lr"] = lr_min
+        if wd_min == wd_max:
+            resolved_best["weight_decay"] = wd_min
+        if gamma_min == gamma_max:
+            resolved_best["gamma"] = gamma_min
+        if dice_min == dice_max:
+            resolved_best["dice_weight"] = dice_min
+        if not enable_boundary_loss:
+            resolved_best["boundary_weight"] = 0.0
+        elif bnd_min == bnd_max:
+            resolved_best["boundary_weight"] = bnd_min
+        atomic_json_save(resolved_best, os.path.join(run_dir, "best_params.json"))
+        return study.best_value, hpo_bounds
 
     atomic_json_save({}, os.path.join(run_dir, "best_params.json"))
-    return max(0.0, best_study_miou[0])
+    return max(0.0, best_study_miou[0]), hpo_bounds
 
 
 # ====================================================================================
@@ -1061,7 +1127,7 @@ def main():
             param.requires_grad = ('patch_embed1.proj' in name)
 
     if phase == "hpo":
-        score = run_hpo_phase(
+        score, hpo_bounds = run_hpo_phase(
             run_dir=run_dir,
             inherit_weights=state["inherit_weights"],
             ModelClass=ModelClass,
@@ -1085,6 +1151,7 @@ def main():
             "phase": phase,
             "best_mIoU": score,
             "val_mIoU_checkpoint": score,
+            "hpo_search_bounds": hpo_bounds,
             "phase1_weights_loaded": state.get("phase1_weights_loaded", None),
             "phase1_weights_path": state.get("phase1_weights_path", None),
             "encoder_init_source": state.get("encoder_init_source", None),
