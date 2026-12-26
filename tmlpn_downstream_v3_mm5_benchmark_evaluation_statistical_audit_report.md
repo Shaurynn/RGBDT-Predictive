@@ -1,7 +1,5 @@
 # TMLPN_Downstream_v3 (MM5) Benchmark Evaluation, Statistical Audit & Causal Backbone Report
 
-> **Asset Directory Note:** All figures and rendered tables in this report reference `./assets/<filename>.png`. Unzip `assets_bundle_v2.zip` in your repository root (or place the 16 `.png` files into `./assets/`) so every visual renders automatically in Markdown viewers, GitHub, and PDF exports.
-
 ---
 
 ## Executive Summary
