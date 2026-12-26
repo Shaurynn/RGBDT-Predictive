@@ -1,7 +1,5 @@
 # TMLPN_Downstream_v3 (MM5) Benchmark Evaluation, Statistical Audit & Causal Backbone Report
 
----
-
 ## Executive Summary
 
 Evaluation of `TMLPN_Downstream_v3` on the multimodal RGB-Depth-Thermal (`MM5`) segmentation benchmark across five deterministic random seeds (`42, 1024, 2048, 4096, 8192`) establishes six primary empirical findings:
